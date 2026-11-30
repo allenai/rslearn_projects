@@ -12,7 +12,7 @@ from fsspec.core import url_to_fs
 from rslp.large_scale_embeddings.sanity_checks.constants import TILE
 
 
-@dataclass
+@dataclass(frozen=True, eq=False)
 class Zone:
     """One zone's array and the pieces needed to place its pixels on the ground."""
 
@@ -23,7 +23,7 @@ class Zone:
     to_lonlat: pyproj.Transformer
 
 
-@dataclass
+@dataclass(frozen=True, eq=False)
 class Store:
     """The opened store and its zones."""
 
