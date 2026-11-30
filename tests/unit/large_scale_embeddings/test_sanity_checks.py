@@ -1,21 +1,23 @@
 import numpy as np
 import pytest
 
-from rslp.large_scale_embeddings.tools.sanity_checks import (
-    TileResult,
-    classification_metrics,
-    cross_tile_duplicates,
-    dem_tile,
-    evaluate_gates,
-    knn_predict,
+from rslp.large_scale_embeddings.sanity_checks.geometry import (
     participation_ratio,
+    uniformity,
+)
+from rslp.large_scale_embeddings.sanity_checks.labels import dem_tile, worldcover_tile
+from rslp.large_scale_embeddings.sanity_checks.probes import (
+    classification_metrics,
+    knn_predict,
     region_of,
     ridge_oof_r2,
     silhouette_cosine,
-    stage1_counts,
-    uniformity,
-    worldcover_tile,
 )
+from rslp.large_scale_embeddings.sanity_checks.run import (
+    cross_tile_duplicates,
+    evaluate_gates,
+)
+from rslp.large_scale_embeddings.sanity_checks.tiles import TileResult, stage1_counts
 
 
 def test_participation_ratio_isotropic_vs_rank_one() -> None:
