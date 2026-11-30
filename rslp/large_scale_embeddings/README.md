@@ -181,6 +181,21 @@ scenes up in the datasets service needs `DATASETS_API_TOKEN`; pass
 `--resolve_sources false` to skip it and leave the source columns empty.
 
 
+Sanity Checks
+-------------
+
+`sanity_checks/` samples tiles worldwide from a finished store and checks valid
+values and duplicates, embedding geometry, land cover, elevation, and climate
+probes, and leave-one-region-out transfer, judging each against a gate:
+
+    python -m rslp.large_scale_embeddings.sanity_checks \
+        --year 2025 \
+        --output results.json
+
+See `sanity_checks/README.md` for what every check measures and why its gate sits
+where it does.
+
+
 Quantization
 ------------
 
