@@ -1,0 +1,191 @@
+model:
+  class_path: rslearn.train.lightning_module.RslearnLightningModule
+  init_args:
+    model:
+      class_path: rslearn.models.singletask.SingleTaskModel
+      init_args:
+        # One time series of 4 infrequent (60-day) mosaics followed by 8 weekly mosaics
+        # (built by ChangeTimeSeriesSampler), encoded together with real timestamps.
+        encoder:
+          - class_path: rslearn.models.olmoearth_pretrain.model.OlmoEarth
+            init_args:
+              model_id: OLMOEARTH_V1_2_BASE
+              patch_size: 4
+              token_pooling: false
+              use_legacy_timestamps: false
+        decoder:
+          # Attention pooling over the timesteps.
+          - class_path: rslearn.models.attention_pooling.SimpleAttentionPool
+            init_args:
+              in_dim: 768
+          - class_path: rslearn.models.pooling_decoder.PoolingDecoder
+            init_args:
+              in_channels: 768
+              # One output per leaf of the label hierarchy.
+              out_channels: 22
+              num_conv_layers: 1
+              num_fc_layers: 2
+          - class_path: rslp.forest_loss_driver.train.HierarchicalClassificationHead
+    scheduler:
+      class_path: rslearn.train.scheduler.PlateauScheduler
+      init_args:
+        factor: 0.2
+        patience: 2
+        min_lr: 0
+        cooldown: 10
+    optimizer:
+      class_path: rslearn.models.olmoearth_pretrain.optimizer.LayerDecayAdamW
+      init_args:
+        lr: 0.0001
+        layer_decay_rate: 0.65
+        num_layers: 12
+        encoder_prefix: model.encoder.0
+data:
+  class_path: rslearn.train.data_module.RslearnDataModule
+  init_args:
+    path: /weka/dfive-default/rslearn-eai/datasets/forest_loss_driver/dataset_v1/20261205_weekly/
+    inputs:
+      frequent:
+        data_type: "raster"
+        layers: ["frequent"]
+        bands: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+        passthrough: true
+        load_all_layers: true
+        load_all_item_groups: true
+      infrequent:
+        data_type: "raster"
+        layers: ["infrequent"]
+        bands: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+        passthrough: true
+        load_all_layers: true
+        load_all_item_groups: true
+      targets:
+        data_type: "vector"
+        layers: ["label"]
+        is_target: true
+    task:
+      class_path: rslp.forest_loss_driver.train.HierarchicalForestLossTask
+      init_args:
+        property_name: "leaf_labels"
+        classes: ["agriculture_small_scale", "agriculture_pasture", "agriculture_soybean", "agriculture_oil_palm", "agriculture_rice", "agriculture_other", "mining_terrace", "mining_riverine", "airstrip", "road", "infrastructure_other", "logging_road", "selective_logging", "burned_area", "human_other", "landslide", "blowdown", "river_dynamics", "flooding", "natural_other", "no_change", "already_altered"]
+        allow_invalid: true
+        prob_property: "probs"
+        enable_confusion_matrix: true
+    batch_size: 8
+    num_workers: 32
+    train_config:
+      transforms:
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
+          init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
+            output_key: sentinel2_l2a
+            select: random
+            # Always keep all 8 weekly images, since at prediction time the window
+            # always covers 8 weeks.
+            full_frequent_probability: 1
+            # Use weekly images before the picked weeks as virtual 60-day history so
+            # the history ends where the picked weeks start, as in prediction.
+            infrequent_period: 60 days, 0:00:00
+        - class_path: rslearn.train.transforms.pad.Pad
+          init_args:
+            mode: "center"
+            size: 64
+            image_selectors:
+              - sentinel2_l2a
+        - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+          init_args:
+            band_names:
+              sentinel2_l2a: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+        - class_path: rslearn.train.transforms.flip.Flip
+          init_args:
+            image_selectors:
+              - sentinel2_l2a
+      tags:
+        split: train
+    val_config:
+      # The val windows end 1, 2, 4, or 8 weeks after the event (option post_weeks).
+      transforms:
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
+          init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
+            output_key: sentinel2_l2a
+            select: latest
+        - class_path: rslearn.train.transforms.pad.Pad
+          init_args:
+            mode: "center"
+            size: 64
+            image_selectors:
+              - sentinel2_l2a
+        - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+          init_args:
+            band_names:
+              sentinel2_l2a: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+      tags:
+        split: val
+    test_config:
+      transforms:
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
+          init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
+            output_key: sentinel2_l2a
+            select: latest
+        - class_path: rslearn.train.transforms.pad.Pad
+          init_args:
+            mode: "center"
+            size: 64
+            image_selectors:
+              - sentinel2_l2a
+        - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+          init_args:
+            band_names:
+              sentinel2_l2a: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+      tags:
+        split: val
+    predict_config:
+      transforms:
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
+          init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
+            output_key: sentinel2_l2a
+            select: latest
+        - class_path: rslearn.train.transforms.pad.Pad
+          init_args:
+            mode: "center"
+            size: 64
+            image_selectors:
+              - sentinel2_l2a
+        - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+          init_args:
+            band_names:
+              sentinel2_l2a: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+      tags:
+        split: val
+      skip_targets: true
+trainer:
+  max_epochs: 100
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: "epoch"
+    - class_path: rslearn.train.callbacks.checkpointing.ManagedBestLastCheckpoint
+      init_args:
+        monitor: val_set_accuracy
+        mode: max
+    - class_path: rslearn.train.prediction_writer.RslearnWriter
+      init_args:
+        output_layer: output
+project_name: 20261205_forest_loss_driver_weekly
+run_name: config.yaml_00
+management_dir: ${RSLP_PREFIX}/projects
