@@ -15,6 +15,7 @@ import shutil
 import tempfile
 from datetime import datetime, timedelta
 from enum import Enum
+from typing import NamedTuple
 
 import numpy as np
 import yaml
@@ -68,6 +69,16 @@ PROVENANCE_DIR_PREFIX = "provenance"
 SENTINEL2_LAYER = "sentinel2_l2a"
 OUTPUT_LAYER = "output"
 
+# In-season runs (in_season_months): the block materializes max(months) mosaics of
+# this many days from the reference timestamp once, then runs the model once per
+# season length on the first `months` of them. Each season length is written to its
+# own store, named by substituting it for STORE_MONTHS_PLACEHOLDER in store_path.
+IN_SEASON_PERIOD_DAYS = 30
+STORE_MONTHS_PLACEHOLDER = "{months}"
+IN_SEASON_MODEL_CLASS = (
+    "rslp.large_scale_embeddings.in_season_model.InSeasonPeriodTimestamps"
+)
+
 # Written once a scratch dataset is materialized, so a later run goes straight to
 # inference.
 MATERIALIZED_SENTINEL = "materialized"
@@ -116,6 +127,78 @@ class AllZeroEmbeddingError(Exception):
     """A pixel with input data has an all-zero embedding, the signature of a NaN."""
 
 
+def in_season_output_layer(months: int) -> str:
+    """The scratch dataset layer holding one season length's embeddings."""
+    return f"{OUTPUT_LAYER}_m{months}"
+
+
+def in_season_store_path(store_path: str, months: int) -> str:
+    """The store for one season length, from a store_path holding the placeholder."""
+    return store_path.replace(STORE_MONTHS_PLACEHOLDER, str(months))
+
+
+def validate_in_season_months(in_season_months: list[int], store_path: str) -> None:
+    """Check the season lengths and that each gets its own store.
+
+    Args:
+        in_season_months: the season lengths, in periods of IN_SEASON_PERIOD_DAYS.
+        store_path: the store path, which must hold STORE_MONTHS_PLACEHOLDER.
+
+    Raises:
+        ValueError: if the lengths are empty, repeated or not positive, or if
+            store_path lacks the placeholder.
+    """
+    if (
+        len(in_season_months) == 0
+        or len(set(in_season_months)) != len(in_season_months)
+        or min(in_season_months) < 1
+    ):
+        raise ValueError(
+            f"in_season_months must be distinct positive integers, got "
+            f"{in_season_months}"
+        )
+    if STORE_MONTHS_PLACEHOLDER not in store_path:
+        raise ValueError(
+            f"store_path {store_path} must contain {STORE_MONTHS_PLACEHOLDER} so each "
+            "season length is written to its own store"
+        )
+
+
+def _in_season_dataset_config(
+    dataset_config_fname: str, in_season_months: list[int]
+) -> dict:
+    """The dataset config for an in-season block.
+
+    Every data source requests max(in_season_months) periods from the reference
+    timestamp, and each season length gets its own output layer.
+
+    Args:
+        dataset_config_fname: the annual dataset config to derive from.
+        in_season_months: the season lengths.
+
+    Returns:
+        the dataset config as a dict.
+    """
+    with open(dataset_config_fname) as f:
+        config = json.load(f)
+    num_periods = max(in_season_months)
+    for layer in config["layers"].values():
+        source = layer.get("data_source")
+        if source is None:
+            continue
+        if source["query_config"]["period_duration"] != f"{IN_SEASON_PERIOD_DAYS}d":
+            raise ValueError(
+                f"in-season runs need {IN_SEASON_PERIOD_DAYS}d periods, got "
+                f"{source['query_config']['period_duration']}"
+            )
+        source["duration"] = f"{num_periods * IN_SEASON_PERIOD_DAYS}d"
+        source["query_config"]["max_matches"] = num_periods
+    output_layer = config["layers"].pop(OUTPUT_LAYER)
+    for months in in_season_months:
+        config["layers"][in_season_output_layer(months)] = output_layer
+    return config
+
+
 def _checkpoint_arg(checkpoint_path: str) -> str:
     """Which encoder argument to pass `checkpoint_path` as.
 
@@ -141,6 +224,7 @@ def _get_model_extra_args(
     overlap_size: int,
     batch_size: int | None = None,
     num_workers: int | None = None,
+    season_months: int | None = None,
 ) -> list[str]:
     """Get the arguments to pass to rslearn model predict, overriding the config.
 
@@ -156,6 +240,9 @@ def _get_model_extra_args(
         overlap_size: overlap in pixels between adjacent crops.
         batch_size: crops per batch, or None to keep the config's value.
         num_workers: data loader processes, or None to keep the config's value.
+        season_months: for an in-season run, the season length to compute: the
+            model uses only the first `season_months` periods from the reference
+            timestamp and writes to that length's output layer.
 
     Returns:
         list of arguments to pass to rslearn model predict.
@@ -179,6 +266,18 @@ def _get_model_extra_args(
     merger = callbacks[0]["init_args"]["merger"]
     merger["init_args"]["downsample_factor"] = location_query_patch_size
     merger["init_args"]["overlap_pixels"] = overlap_size // location_query_patch_size
+
+    if season_months is not None:
+        encoder[0]["class_path"] = IN_SEASON_MODEL_CLASS
+        encoder_args["max_matches"] = season_months
+        # The periods are counted back from the end of (T, T + duration), so this
+        # puts them at the first season_months materialized periods.
+        encoder_args["duration"] = str(
+            timedelta(days=season_months * IN_SEASON_PERIOD_DAYS)
+        )
+        callbacks[0]["init_args"]["output_layer"] = in_season_output_layer(
+            season_months
+        )
 
     args = [
         "--model.init_args.model.init_args.encoder",
@@ -270,7 +369,8 @@ def _collect_provenance(windows: list[Window]) -> dict[str, dict]:
     for window in windows:
         layers: dict[str, list[dict]] = {}
         for layer_name, layer_data in window.load_layer_datas().items():
-            if layer_name == OUTPUT_LAYER:
+            # Also skips the in-season output layers.
+            if layer_name.startswith(OUTPUT_LAYER):
                 continue
             group_time_ranges = layer_data.group_time_ranges or [None] * len(
                 layer_data.serialized_item_groups
@@ -335,6 +435,8 @@ def _read_window_embeddings(
     window: Window,
     bounds: PixelBounds,
     location_query_patch_size: int,
+    output_layer: str = OUTPUT_LAYER,
+    season_end: datetime | None = None,
 ) -> np.ndarray:
     """Read a window's int8 embeddings, with pixels lacking Sentinel-2 set to nodata.
 
@@ -343,6 +445,9 @@ def _read_window_embeddings(
         window: the window to read.
         bounds: the part of the window to read, at the input resolution.
         location_query_patch_size: input pixels per output embedding.
+        output_layer: the layer holding the embeddings.
+        season_end: for an in-season length, the end of its season: Sentinel-2
+            mosaics after it were not model input, so they do not make a pixel valid.
 
     Returns:
         the int8 embedding array of shape (band, height, width).
@@ -363,8 +468,8 @@ def _read_window_embeddings(
         bounds[3] // scale,
     )
     raster = window.data.read_raster(
-        OUTPUT_LAYER,
-        dataset.layers[OUTPUT_LAYER].band_sets[0].bands,
+        output_layer,
+        dataset.layers[output_layer].band_sets[0].bands,
         GeotiffRasterFormat(),
         projection=out_projection,
         bounds=out_bounds,
@@ -372,11 +477,31 @@ def _read_window_embeddings(
     )
     embeddings = raster.get_chw_array().copy()
 
-    # A pixel is valid if any band is nonzero in any Sentinel-2 mosaic.
+    s2_group_time_ranges = None
+    if season_end is not None:
+        s2_data = window.load_layer_datas().get(SENTINEL2_LAYER)
+        s2_group_time_ranges = s2_data.group_time_ranges if s2_data else None
+        if s2_group_time_ranges is None:
+            raise ValueError(
+                f"window {window.name} has no Sentinel-2 group time ranges, so the "
+                "mosaics inside the season cannot be told apart"
+            )
+
+    # A pixel is valid if any band is nonzero in any Sentinel-2 mosaic the model saw.
     valid = np.zeros((bounds[3] - bounds[1], bounds[2] - bounds[0]), dtype=bool)
     for layer_name, group_idx in window.list_completed_layers():
         if layer_name != SENTINEL2_LAYER:
             continue
+        if season_end is not None and s2_group_time_ranges is not None:
+            group_time_range = s2_group_time_ranges[group_idx]
+            if group_time_range is None:
+                raise ValueError(
+                    f"window {window.name} Sentinel-2 group {group_idx} has no time "
+                    "range"
+                )
+            group_start, group_end = group_time_range
+            if group_start + (group_end - group_start) / 2 >= season_end:
+                continue
         s2_array = window.data.read_raster(
             SENTINEL2_LAYER,
             dataset.layers[SENTINEL2_LAYER].band_sets[0].bands,
@@ -424,6 +549,8 @@ def _write_window_by_name(
     time_index: int,
     location_query_patch_size: int,
     context_pixels: int,
+    output_layer: str = OUTPUT_LAYER,
+    season_end: datetime | None = None,
 ) -> None:
     """Load one window from the scratch dataset and write its embeddings to the store.
 
@@ -437,6 +564,9 @@ def _write_window_by_name(
         location_query_patch_size: input pixels per output embedding.
         context_pixels: the margin the window carries on each side, read as model
             input but not written.
+        output_layer: the layer holding the embeddings.
+        season_end: the end of the season for an in-season length, see
+            _read_window_embeddings.
     """
     dataset = Dataset(ds_path)
     windows = dataset.load_windows(groups=[PREDICTION_GROUP], names=[window_name])
@@ -450,7 +580,12 @@ def _write_window_by_name(
         raise ValueError(f"window {window_name} is in EPSG:{epsg}, expected 326NN")
     bounds = _core_bounds(window, context_pixels)
     embeddings = _read_window_embeddings(
-        dataset, window, bounds, location_query_patch_size
+        dataset,
+        window,
+        bounds,
+        location_query_patch_size,
+        output_layer=output_layer,
+        season_end=season_end,
     )
     write_window_region(
         store_path=store_path,
@@ -480,6 +615,7 @@ def predict_pipeline(
     num_workers: int | None = None,
     scratch_path: str | None = None,
     upload_workers: int = 16,
+    in_season_months: list[int] | None = None,
 ) -> None:
     """Compute quantized OlmoEarth embeddings over one block.
 
@@ -509,6 +645,12 @@ def predict_pipeline(
             default a temporary directory is used and deleted.
         upload_workers: processes writing windows to the store. If scratch_path was
             already filled by the materialize workflow, inference runs on it directly.
+        in_season_months: compute in-season embeddings instead of annual ones: one
+            embedding map per entry, from the first that many IN_SEASON_PERIOD_DAYS
+            periods after the reference timestamp. The imagery for the longest is
+            materialized once and shared. store_path must hold
+            STORE_MONTHS_PLACEHOLDER, which is replaced by each entry to name its
+            store.
     """
     _run_block(materialize_only=False, **locals())
 
@@ -532,6 +674,7 @@ def materialize_pipeline(
     batch_size: int | None = None,
     num_workers: int | None = None,
     upload_workers: int = 16,
+    in_season_months: list[int] | None = None,
 ) -> None:
     """Only materialize one block's imagery into scratch_path.
 
@@ -559,9 +702,12 @@ def _run_block(
     num_workers: int | None,
     scratch_path: str | None,
     upload_workers: int,
+    in_season_months: list[int] | None,
     materialize_only: bool,
 ) -> None:
     """Validate the arguments and process the block, see predict_pipeline."""
+    if in_season_months is not None:
+        validate_in_season_months(in_season_months, store_path)
     for name, value in (
         ("window_size", window_size),
         ("overlap_size", overlap_size),
@@ -612,6 +758,7 @@ def _run_block(
         batch_size=batch_size,
         num_workers=num_workers,
         upload_workers=upload_workers,
+        in_season_months=in_season_months,
         materialize_only=materialize_only,
     )
     if scratch_path is None:
@@ -619,6 +766,81 @@ def _run_block(
             _process_block(ds_path=UPath(tmp_dir) / "dataset", **process_kwargs)
     else:
         _process_block(ds_path=UPath(scratch_path), **process_kwargs)
+
+
+class _PredictionPass(NamedTuple):
+    """One embedding map computed from a block: annual, or one season length."""
+
+    # The season length, or None for the annual map.
+    months: int | None
+    output_layer: str
+    store_path: str
+    # Sentinel-2 mosaics from here on were not model input; None for annual.
+    season_end: datetime | None
+
+
+def _upload_pass(
+    prediction_pass: _PredictionPass,
+    windows: list[Window],
+    ds_path: UPath,
+    time_index: int,
+    location_query_patch_size: int,
+    context_pixels: int,
+    upload_workers: int,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Write one pass's window embeddings to its store.
+
+    Args:
+        prediction_pass: the pass to write.
+        windows: the block's windows.
+        ds_path: the scratch dataset path.
+        time_index: the index into the store's time axis for this reference year.
+        location_query_patch_size: input pixels per output embedding.
+        context_pixels: the margin each window carries on each side.
+        upload_workers: processes writing windows to the store.
+
+    Returns:
+        the crop offsets written and those skipped for missing data.
+    """
+    written: list[list[int]] = []
+    skipped_no_data: list[list[int]] = []
+    upload_kwargs: list[dict] = []
+    for window in windows:
+        crop_offset = list(_core_bounds(window, context_pixels)[:2])
+        # No output means a required input layer was missing.
+        if not window.is_layer_completed(prediction_pass.output_layer):
+            skipped_no_data.append(crop_offset)
+            continue
+        upload_kwargs.append(
+            {
+                "ds_path": ds_path,
+                "window_name": window.name,
+                "store_path": prediction_pass.store_path,
+                "time_index": time_index,
+                "location_query_patch_size": location_query_patch_size,
+                "context_pixels": context_pixels,
+                "output_layer": prediction_pass.output_layer,
+                "season_end": prediction_pass.season_end,
+            }
+        )
+        written.append(crop_offset)
+    if len(upload_kwargs) > 0:
+        # forkserver, since the CUDA context from prediction cannot be forked.
+        pool = multiprocessing.get_context("forkserver").Pool(upload_workers)
+        try:
+            for _ in star_imap_unordered(pool, _write_window_by_name, upload_kwargs):
+                pass
+        finally:
+            pool.close()
+            pool.join()
+    if len(windows) > 0:
+        logger.info(
+            "wrote %d crops to %s (%d skipped due to missing data)",
+            len(written),
+            prediction_pass.store_path,
+            len(skipped_no_data),
+        )
+    return written, skipped_no_data
 
 
 def _process_block(
@@ -639,6 +861,7 @@ def _process_block(
     batch_size: int | None,
     num_workers: int | None,
     upload_workers: int,
+    in_season_months: list[int] | None,
     materialize_only: bool,
 ) -> None:
     """Process one block using the given scratch dataset path.
@@ -651,7 +874,14 @@ def _process_block(
     materialized = (ds_path / MATERIALIZED_SENTINEL).exists()
     if not materialized:
         ds_path.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(dataset_config_fname, ds_path / "config.json")
+        if in_season_months is None:
+            shutil.copyfile(dataset_config_fname, ds_path / "config.json")
+        else:
+            with (ds_path / "config.json").open("w") as f:
+                json.dump(
+                    _in_season_dataset_config(dataset_config_fname, in_season_months),
+                    f,
+                )
 
     wedge = get_zone_wedge(projection.crs, projection.x_resolution)
     kept_crops = list_kept_crops(projection, bounds, PATCH_SIZE, wedge=wedge)
@@ -708,12 +938,28 @@ def _process_block(
         logger.info("materialized %d windows into %s", len(windows), ds_path)
         return
 
-    written: list[list[int]] = []
-    skipped_no_data: list[list[int]] = []
-    if len(windows) > 0:
-        if not any(window.is_layer_completed(SENTINEL2_LAYER) for window in windows):
-            logger.info("skipping prediction since no windows have data")
-        else:
+    # One pass per embedding map: the annual one, or one per season length.
+    passes: list[_PredictionPass] = (
+        [_PredictionPass(None, OUTPUT_LAYER, store_path, None)]
+        if in_season_months is None
+        else [
+            _PredictionPass(
+                months,
+                in_season_output_layer(months),
+                in_season_store_path(store_path, months),
+                time_range[0] + timedelta(days=months * IN_SEASON_PERIOD_DAYS),
+            )
+            for months in sorted(in_season_months)
+        ]
+    )
+    has_data = any(window.is_layer_completed(SENTINEL2_LAYER) for window in windows)
+    if len(windows) == 0:
+        logger.info("no crops to process for this block")
+    elif not has_data:
+        logger.info("skipping prediction since no windows have data")
+    results: dict[int | None, tuple[list[list[int]], list[list[int]]]] = {}
+    for prediction_pass in passes:
+        if has_data:
             run_model_predict(
                 model_config_fname,
                 ds_path,
@@ -726,45 +972,20 @@ def _process_block(
                     overlap_size=overlap_size,
                     batch_size=batch_size,
                     num_workers=num_workers,
+                    season_months=prediction_pass.months,
                 ),
             )
-
-        upload_kwargs: list[dict] = []
-        for window in windows:
-            crop_offset = list(_core_bounds(window, context_pixels)[:2])
-            # No output means a required input layer was missing.
-            if not window.is_layer_completed(OUTPUT_LAYER):
-                skipped_no_data.append(crop_offset)
-                continue
-            upload_kwargs.append(
-                {
-                    "ds_path": ds_path,
-                    "window_name": window.name,
-                    "store_path": store_path,
-                    "time_index": time_index,
-                    "location_query_patch_size": location_query_patch_size,
-                    "context_pixels": context_pixels,
-                }
-            )
-            written.append(crop_offset)
-        if len(upload_kwargs) > 0:
-            # forkserver, since the CUDA context from prediction cannot be forked.
-            pool = multiprocessing.get_context("forkserver").Pool(upload_workers)
-            try:
-                for _ in star_imap_unordered(
-                    pool, _write_window_by_name, upload_kwargs
-                ):
-                    pass
-            finally:
-                pool.close()
-                pool.join()
-        logger.info(
-            "wrote %d crops (%d skipped due to missing data)",
-            len(written),
-            len(skipped_no_data),
+        results[prediction_pass.months] = _upload_pass(
+            prediction_pass=prediction_pass,
+            windows=windows,
+            ds_path=ds_path,
+            time_index=time_index,
+            location_query_patch_size=location_query_patch_size,
+            context_pixels=context_pixels,
+            upload_workers=upload_workers,
         )
-    else:
-        logger.info("no crops to process for this block")
+    # The marker's top-level lists describe the annual map, or the longest season.
+    written, skipped_no_data = results[passes[-1].months]
 
     # Provenance first, so a failure leaves the block unmarked and retried.
     code_version = os.environ.get(CODE_VERSION_ENV_VAR)
@@ -804,6 +1025,15 @@ def _process_block(
         "context_pixels": context_pixels,
         "code_version": code_version,
     }
+    if in_season_months is not None:
+        marker["in_season"] = {
+            str(prediction_pass.months): {
+                "store_path": prediction_pass.store_path,
+                "written": results[prediction_pass.months][0],
+                "skipped_no_data": results[prediction_pass.months][1],
+            }
+            for prediction_pass in passes
+        }
     marker_fname.parent.mkdir(parents=True, exist_ok=True)
     with marker_fname.open("w") as f:
         json.dump(marker, f)

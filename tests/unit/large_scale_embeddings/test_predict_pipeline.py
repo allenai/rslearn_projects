@@ -387,7 +387,9 @@ def test_context_pixels_pad_the_windows_but_not_what_is_written(
         ):
             window.mark_layer_completed(pp.OUTPUT_LAYER)
 
-    def fake_read(d: object, w: object, bounds: tuple, p: int) -> np.ndarray:
+    def fake_read(
+        d: object, w: object, bounds: tuple, p: int, **kwargs: object
+    ) -> np.ndarray:
         reads.append(tuple(bounds))
         return np.zeros((128, 4, 4), np.int8)
 

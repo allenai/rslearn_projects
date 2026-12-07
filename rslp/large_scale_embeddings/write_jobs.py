@@ -30,6 +30,8 @@ from rslp.large_scale_embeddings.predict_pipeline import (
     RESOLUTION,
     EmbeddingInputs,
     get_marker_fname,
+    in_season_store_path,
+    validate_in_season_months,
 )
 from rslp.large_scale_embeddings.tiling import (
     UTM_MAX_LAT,
@@ -358,6 +360,7 @@ def get_jobs(
     blocks_fname: str | None = None,
     count: int | None = None,
     job_size: int = DEFAULT_JOB_SIZE,
+    in_season_months: list[int] | None = None,
 ) -> list[list[str]]:
     """Get the prediction jobs for every uncompleted block.
 
@@ -384,6 +387,8 @@ def get_jobs(
         count: limit to this many tasks (randomly sampled).
         job_size: the pixel size of each block; a divisor of TILE_SIZE and a multiple
             of PATCH_SIZE.
+        in_season_months: compute in-season embeddings for these season lengths
+            (see predict_pipeline); store_path must hold the months placeholder.
 
     Returns:
         a list of worker argument lists, one per block.
@@ -417,6 +422,11 @@ def get_jobs(
         logger.info("Randomly sampled %d tasks", len(tasks))
 
     time_range_json = json.dumps([timestamp.isoformat(), timestamp.isoformat()])
+    in_season_args = (
+        []
+        if in_season_months is None
+        else ["--in_season_months", json.dumps(in_season_months)]
+    )
     return [
         [
             "--inputs",
@@ -445,6 +455,7 @@ def get_jobs(
             str(overlap_size),
             "--context_pixels",
             str(context_pixels),
+            *in_season_args,
         ]
         for projection, bounds in tasks
     ]
@@ -468,6 +479,7 @@ def write_jobs(
     blocks_fname: str | None = None,
     count: int | None = None,
     job_size: int = DEFAULT_JOB_SIZE,
+    in_season_months: list[int] | None = None,
 ) -> None:
     """Enumerate blocks for one reference timestamp and write jobs to a Beaker queue.
 
@@ -495,11 +507,24 @@ def write_jobs(
             `block_id`s. See `enumerate_blocks`.
         count: limit to this many tasks (randomly sampled).
         job_size: the pixel size of each block (see get_jobs).
+        in_season_months: compute in-season embeddings for these season lengths,
+            each into its own store (see predict_pipeline). store_path must hold the
+            months placeholder, and every season's store must have the same years.
     """
-    years = zarr_store.get_store_years(store_path)
+    if in_season_months is None:
+        store_paths = [store_path]
+    else:
+        validate_in_season_months(in_season_months, store_path)
+        store_paths = [
+            in_season_store_path(store_path, months) for months in in_season_months
+        ]
+    all_years = [zarr_store.get_store_years(path) for path in store_paths]
+    years = all_years[0]
+    if any(other != years for other in all_years):
+        raise ValueError(f"stores {store_paths} have different years {all_years}")
     if timestamp.year not in years:
         raise ValueError(
-            f"store {store_path} has years {years} but timestamp year "
+            f"store {store_paths[0]} has years {years} but timestamp year "
             f"{timestamp.year} is not among them (run init_store first)"
         )
 
@@ -521,6 +546,7 @@ def write_jobs(
         blocks_fname=blocks_fname,
         count=count,
         job_size=job_size,
+        in_season_months=in_season_months,
     )
     # Shuffled so output appears across the world rather than zone by zone.
     random.shuffle(jobs)
@@ -543,6 +569,7 @@ def init_store(
     build_version: str | None = None,
     zstd_level: int = zarr_store.DEFAULT_ZSTD_LEVEL,
     overwrite: bool = False,
+    in_season_months: list[int] | None = None,
 ) -> None:
     """Create the GeoZarr store before enqueuing prediction jobs.
 
@@ -563,7 +590,28 @@ def init_store(
             unset.
         zstd_level: zstd compression level for the arrays.
         overwrite: whether to overwrite an existing store.
+        in_season_months: create one store per season length instead, naming each
+            by replacing the months placeholder in store_path.
     """
+    if in_season_months is not None:
+        validate_in_season_months(in_season_months, store_path)
+        for months in in_season_months:
+            init_store(
+                store_path=in_season_store_path(store_path, months),
+                years=years,
+                model_url=model_url,
+                license_url=license_url,
+                matryoshka_dims=matryoshka_dims,
+                inputs=inputs,
+                source_data=source_data,
+                zone_numbers=zone_numbers,
+                location_query_patch_size=location_query_patch_size,
+                band_chunk=band_chunk,
+                build_version=build_version,
+                zstd_level=zstd_level,
+                overwrite=overwrite,
+            )
+        return
     if zone_numbers is None:
         zone_numbers = list(range(1, 61))
     if PATCH_SIZE % location_query_patch_size != 0:

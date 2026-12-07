@@ -157,6 +157,46 @@ Progress can be monitored by counting markers in `completed_path`. To retry fail
 blocks, run `write_jobs` again: completed blocks are excluded.
 
 
+In-Season Embeddings
+--------------------
+
+`--in_season_months '[3, 4, 5, 6, 7]'` (on `init_store`, `write_jobs` and so on to
+`predict`) computes one embedding map per season length instead of the annual one:
+each from the first N 30-day mosaics after the reference timestamp. A block
+materializes the longest season once, then runs the model once per length, each time
+with an N-period grid (`in_season_model.InSeasonPeriodTimestamps` drops the mosaics
+after the season). Each length is written to its own store: `store_path` must hold
+`{months}`, which is replaced by the length. Pixels whose only Sentinel-2 data lies
+after the season are nodata in that season's store. One completion marker covers all
+lengths and lists each one's windows under `in_season`.
+
+For example, Feb-Apr through Feb-Aug at 20 m/pixel over metropolitan France for 2024
+(repeat `write_jobs` per year, with every year listed in `init_store`):
+
+    python -m rslp.main large_scale_embeddings init_store \
+        --store_path 'gs://BUCKET/france_inseason_m{months}.zarr' \
+        --years '[2021, 2022, 2023, 2024, 2025]' \
+        --location_query_patch_size 2 \
+        --in_season_months '[3, 4, 5, 6, 7]' \
+        --zone_numbers '[30, 31, 32]' \
+        --model_url https://huggingface.co/allenai/MODEL \
+        --license_url https://example.com/LICENSE.txt
+
+    python -m rslp.main large_scale_embeddings write_jobs \
+        --inputs S2_S1_LANDSAT_DISTILLED \
+        --timestamp '2024-02-01T00:00:00+00:00' \
+        --store_path 'gs://BUCKET/france_inseason_m{months}.zarr' \
+        --completed_path gs://BUCKET/france_inseason_completed_2024/ \
+        --location_query_patch_size 2 \
+        --in_season_months '[3, 4, 5, 6, 7]' \
+        --geojson_fname france.geojson \
+        --checkpoint_path /path/to/checkpoint \
+        --queue_name USER/embeddings-queue
+
+Periods are 30 days, not calendar months: from 1 February, three periods end on 2 May
+and seven on 30 August.
+
+
 Exporting Provenance
 --------------------
 
