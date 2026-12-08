@@ -379,7 +379,7 @@ def test_select_task_uses_levels_in_any_project() -> None:
 
 
 def test_create_window_writes_label_and_updates(tmp_path: Path) -> None:
-    config_path = Path("data/forest_loss_driver/20261208_weekly/config.json")
+    config_path = Path("data/forest_loss_driver/20261209_weekly/config.json")
     (tmp_path / "config.json").write_bytes(config_path.read_bytes())
     dataset = Dataset(UPath(tmp_path))
 

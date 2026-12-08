@@ -1,22 +1,19 @@
 Weekly (change alert style) forest loss driver model. Given a forest loss event and a
 prediction time R after it, the model classifies the driver of the loss from Sentinel-2
-L2A time series: 8 weekly mosaics before R, plus 4 60-day mosaics further back as the
-history. It predicts the leaves of the label hierarchy in
+L2A time series: the weekly mosaics of the 8 weeks before R, plus 4 60-day mosaics
+before them as the history. It predicts the leaves of the label hierarchy in
 `rslp/forest_loss_driver/hierarchy.py` with `HierarchicalClassificationHead` on top of
-OlmoEarth-v1.2-Base, and the training time series are built the same way as the
-OlmoEarth Run inference config.
+OlmoEarth-v1.2-Base. The time series are built with
+`rslearn.change_alerts.sampler.ChangeTimeSeriesSampler`.
 
 ## Inference timing
 
 The OlmoEarth Run config inputs, for a prediction time R:
 
-- the weekly mosaics of the latest 8 non-empty weeks among the 12 weeks before R (the 8
-  weeks before R, falling back to up to 4 earlier weeks when weeks have no images);
-- the 60-day mosaics of the latest 4 non-empty periods among the 8 periods ending 84 days
-  before R (offset_days 84).
-
-So the 60-day images always end before every weekly image, even when the weekly images
-fall back to earlier weeks.
+- the weekly mosaics of the 8 weeks before R, skipping weeks without images
+  (`min_periods: 1`, no recovery periods), so between 1 and 8 weekly images;
+- the 60-day mosaics of the latest 4 non-empty periods among the 8 periods ending 56 days
+  before R (offset_days 56), i.e. ending where the weekly weeks start.
 
 ## Labels
 
@@ -42,27 +39,28 @@ the same as in earlier versions of the dataset for the events they share.
 Layers (`config.json`, all Sentinel-2 L2A from OlmoEarth Datasets):
 
 - `frequent`: weekly mosaics covering the window.
-- `pre_frequent`: weekly mosaics of the 4 weeks before the window.
-- `infrequent`: the latest 4 non-empty 60-day mosaics among the 8 periods ending 4 weeks
-  before the window start.
+- `infrequent`: the latest 4 non-empty 60-day mosaics among the 8 periods ending at the
+  window start.
 - `label`: the event polygon with the allowed leaves (`leaf_labels`), the raw label,
   the legacy flat category, and the level fields.
 
 Windows:
 
 - Train events: one window from 7 weeks before to 8 weeks after the event.
-  `ForestLossTimeSeriesSampler` (`rslp/forest_loss_driver/sampler.py`) with
-  `select: random` picks a prediction time R in it, keeps up to 8 weekly images after
-  R - 84 days, and uses the 60-day images plus weekly images before R - 84 days (as
-  virtual 60-day images) as the history.
+  `ChangeTimeSeriesSampler` with `select: random` picks 8 consecutive weekly images in
+  it (ending 1 to 8 weeks after the event), and uses the 60-day images plus the weekly
+  images before them (as virtual 60-day images) as the history, so that the history ends
+  where the picked weeks start. With probability 0.2 (`full_frequent_probability: 0.8`)
+  it keeps only the latest 1 to 7 of the picked images, since at inference time weeks
+  without images are skipped.
 - Val events: prediction windows covering the 8 weeks before R = event + 1, 2, 4, or 8
   weeks (option `post_weeks`, named `{task}_w{post_weeks}`), 2,808 windows in all. With
-  `select: latest`, the pre_frequent weeks are the fallback weeks and the infrequent
-  layer ends at R - 84 days, exactly as at inference time.
+  `select: latest`, the sampler uses the window's weekly images and the 60-day history
+  ending at the window start, exactly as at inference time.
 
 ```
 python -m rslp.forest_loss_driver.create_dataset \
-    --ds-path /weka/dfive-default/rslearn-eai/datasets/forest_loss_driver/dataset_v1/20261208_weekly
+    --ds-path /weka/dfive-default/rslearn-eai/datasets/forest_loss_driver/dataset_v1/20261209_weekly
 rslearn dataset prepare --root [DS_PATH] --workers 64
 rslearn dataset materialize --root [DS_PATH] --workers 64 --no-use-initial-job
 ```
@@ -75,25 +73,10 @@ selected by `val_set_accuracy` (the top predicted leaf is one of the allowed lea
 
 ```
 python -m rslp.main common beaker_train \
-    --config_path data/forest_loss_driver/20261208_weekly/config.yaml \
+    --config_path data/forest_loss_driver/20261209_weekly/config.yaml \
     --image_name [IMAGE] --cluster+=ai2/jupiter --cluster+=ai2/ceres --gpus 1
 ```
 
 ## Results
 
-2026-12-08 run (best checkpoint at epoch 5; validation loss rises after the first few
-epochs while set accuracy plateaus). Accuracy on the val windows by `post_weeks` (702
-events each):
-
-| post_weeks | set | leaf | level1 | level2 | legacy |
-|---|---|---|---|---|---|
-| 1 | 0.620 | 0.572 | 0.861 | 0.739 | 0.811 |
-| 2 | 0.610 | 0.560 | 0.854 | 0.729 | 0.809 |
-| 4 | 0.598 | 0.547 | 0.851 | 0.728 | 0.806 |
-| 8 | 0.610 | 0.556 | 0.855 | 0.742 | 0.816 |
-
-Compared with the previous weekly model (trained on the labels before the relabeling and
-without the Monocrop Validation 2026-10 events) on the same windows, set accuracy is
-+0.043, +0.027, +0.000, and +0.027 at post_weeks 1, 2, 4, and 8. The gain comes from
-the relabeled and the Monocrop Validation 2026-10 events; on events whose labels did not
-change, the two models are about the same.
+To be filled in after training.

@@ -8,19 +8,19 @@ loss polygon and the label. The Sentinel-2 images are then obtained by the stand
 
 The windows use the weekly (change alert style) layout of the model, which inputs 8
 weekly Sentinel-2 mosaics ending at a time R plus 4 60-day mosaics before them (see
-data/forest_loss_driver/20261208_weekly/README.md):
+data/forest_loss_driver/20261209_weekly/README.md):
 
 - A train event gets one window named after the task, spanning from 7 weeks before to
   8 weeks after the event. Its frequent (weekly) layer covers the window, so 8
   consecutive weeks within it end 1 to 8 weeks after the event, and
-  ForestLossTimeSeriesSampler picks them at a random position.
+  rslearn.change_alerts.sampler.ChangeTimeSeriesSampler picks them at a random
+  position.
 - A val event gets one window per post_weeks in VAL_POST_WEEKS, named
   {task}_w{post_weeks}, spanning the 8 weeks before R = event + post_weeks weeks. These
   are prediction windows, as at inference time.
 
-The pre_frequent layer covers the 4 weeks before the window (used when weeks are
-missing, like the recovery periods at inference time), and the infrequent layer ends 4
-weeks before the window start, i.e. 12 weeks before the end of a prediction window.
+The infrequent layer ends at the window start, i.e. 8 weeks before the end of a
+prediction window, where its weekly images begin.
 
 Each label is resolved to the set of allowed leaves of ACA's label hierarchy (see
 rslp.forest_loss_driver.hierarchy), written as `leaf_labels`. Where the label also
@@ -31,7 +31,7 @@ Re-running the script is incremental: existing windows are skipped unless the St
 annotation has been updated since the window was created (or the label format has
 changed), in which case only the label layer is rewritten.
 
-See data/forest_loss_driver/20261208_weekly/README.md for usage.
+See data/forest_loss_driver/20261209_weekly/README.md for usage.
 """
 
 from __future__ import annotations
@@ -887,7 +887,7 @@ def main() -> None:
     parser.add_argument(
         "--config-path",
         type=Path,
-        default=Path("data/forest_loss_driver/20261208_weekly/config.json"),
+        default=Path("data/forest_loss_driver/20261209_weekly/config.json"),
         help="Dataset config copied to DS_PATH/config.json when it does not exist.",
     )
     parser.add_argument(

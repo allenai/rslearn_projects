@@ -4,9 +4,9 @@ model:
     model:
       class_path: rslearn.models.singletask.SingleTaskModel
       init_args:
-        # One time series of 4 infrequent (60-day) mosaics followed by 8 weekly mosaics
-        # (built by ForestLossTimeSeriesSampler as at inference time), encoded together
-        # with real timestamps.
+        # One time series of up to 4 infrequent (60-day) mosaics followed by up to 8
+        # weekly mosaics (built by ChangeTimeSeriesSampler), encoded together with real
+        # timestamps.
         encoder:
           - class_path: rslearn.models.olmoearth_pretrain.model.OlmoEarth
             init_args:
@@ -44,7 +44,7 @@ model:
 data:
   class_path: rslearn.train.data_module.RslearnDataModule
   init_args:
-    path: /weka/dfive-default/rslearn-eai/datasets/forest_loss_driver/dataset_v1/20261208_weekly/
+    path: /weka/dfive-default/rslearn-eai/datasets/forest_loss_driver/dataset_v1/20261209_weekly/
     inputs:
       frequent:
         data_type: "raster"
@@ -53,15 +53,6 @@ data:
         passthrough: true
         load_all_layers: true
         load_all_item_groups: true
-      # The 4 weeks before the window, used when weeks are missing.
-      pre_frequent:
-        data_type: "raster"
-        layers: ["pre_frequent"]
-        bands: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
-        passthrough: true
-        load_all_layers: true
-        load_all_item_groups: true
-        required: false
       infrequent:
         data_type: "raster"
         layers: ["infrequent"]
@@ -85,13 +76,22 @@ data:
     num_workers: 32
     train_config:
       transforms:
-        # Simulates a prediction time R within the train window: up to 8 weekly images
-        # after R - 84 days, and 60-day history (plus weekly images before R - 84 days
-        # as virtual history) ending at R - 84 days, as at inference time.
-        - class_path: rslp.forest_loss_driver.sampler.ForestLossTimeSeriesSampler
+        # 8 consecutive weekly images at a random position in the train window, with
+        # the 60-day history (plus weekly images before them as virtual 60-day history)
+        # ending where they start, as at inference time.
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
           init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
             output_key: sentinel2_l2a
             select: random
+            # Usually keep all 8 weekly images. Otherwise keep only the latest 1 to 7,
+            # since at inference time weeks without images are skipped rather than
+            # replaced by earlier weeks.
+            full_frequent_probability: 0.8
+            infrequent_period: 60 days, 0:00:00
         - class_path: rslearn.train.transforms.pad.Pad
           init_args:
             mode: "center"
@@ -110,11 +110,15 @@ data:
         split: train
     val_config:
       # The val windows end 1, 2, 4, or 8 weeks after the event (option post_weeks).
-      # As at inference time: the latest 8 non-empty weeks among the 12 weeks before
-      # the window end, and the 60-day history ending 12 weeks before it.
+      # As at inference time: the weekly images of the 8 weeks before the window end,
+      # and the 60-day history ending where those weeks start.
       transforms:
-        - class_path: rslp.forest_loss_driver.sampler.ForestLossTimeSeriesSampler
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
           init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
             output_key: sentinel2_l2a
             select: latest
         - class_path: rslearn.train.transforms.pad.Pad
@@ -131,8 +135,12 @@ data:
         split: val
     test_config:
       transforms:
-        - class_path: rslp.forest_loss_driver.sampler.ForestLossTimeSeriesSampler
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
           init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
             output_key: sentinel2_l2a
             select: latest
         - class_path: rslearn.train.transforms.pad.Pad
@@ -149,8 +157,12 @@ data:
         split: val
     predict_config:
       transforms:
-        - class_path: rslp.forest_loss_driver.sampler.ForestLossTimeSeriesSampler
+        - class_path: rslearn.change_alerts.sampler.ChangeTimeSeriesSampler
           init_args:
+            frequent_key: frequent
+            num_frequent: 8
+            infrequent_key: infrequent
+            num_infrequent: 4
             output_key: sentinel2_l2a
             select: latest
         - class_path: rslearn.train.transforms.pad.Pad
@@ -179,6 +191,6 @@ trainer:
     - class_path: rslearn.train.prediction_writer.RslearnWriter
       init_args:
         output_layer: output
-project_name: 20261208_forest_loss_driver_weekly_v2
+project_name: 20261209_forest_loss_driver_weekly
 run_name: config.yaml_00
 management_dir: ${RSLP_PREFIX}/projects
