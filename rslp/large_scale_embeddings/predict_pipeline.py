@@ -18,6 +18,8 @@ from enum import Enum
 from typing import NamedTuple
 
 import numpy as np
+import shapely
+import shapely.geometry
 import yaml
 from rasterio.enums import Resampling
 from rslearn.const import WGS84_PROJECTION
@@ -420,6 +422,46 @@ def _crop_crosses_bad_longitude(projection: Projection, bounds: PixelBounds) -> 
     return touches_antimeridian or spans_the_seam
 
 
+# Longest edge segment, in degrees, of a GeoJSON footprint before it is reprojected, so
+# its edges stay close to the curves they stand for in UTM.
+GEOJSON_EDGE_SEGMENT_DEG = 0.05
+
+
+def _crops_in_geojson(
+    projection: Projection, crops: list[PixelBounds], geojson_fname: str
+) -> list[PixelBounds]:
+    """Keep the crops that intersect a feature of a WGS84 GeoJSON file.
+
+    Args:
+        projection: the block's projection.
+        crops: the crop bounds to filter.
+        geojson_fname: the WGS84 GeoJSON file.
+
+    Returns:
+        the crops intersecting any feature, in their original order.
+    """
+    with UPath(geojson_fname).open() as f:
+        features = json.load(f)["features"]
+    shapes = [
+        STGeometry(
+            WGS84_PROJECTION,
+            shapely.segmentize(
+                shapely.geometry.shape(feature["geometry"]),
+                max_segment_length=GEOJSON_EDGE_SEGMENT_DEG,
+            ),
+            None,
+        )
+        .to_projection(projection)
+        .shp
+        for feature in features
+    ]
+    return [
+        crop
+        for crop in crops
+        if any(shp.intersects(shapely_box(*crop)) for shp in shapes)
+    ]
+
+
 def _core_bounds(window: Window, context_pixels: int) -> PixelBounds:
     """The window's bounds without its context margin, i.e. the crop it writes."""
     return (
@@ -616,6 +658,7 @@ def predict_pipeline(
     scratch_path: str | None = None,
     upload_workers: int = 16,
     in_season_months: list[int] | None = None,
+    geojson_fname: str | None = None,
 ) -> None:
     """Compute quantized OlmoEarth embeddings over one block.
 
@@ -651,6 +694,8 @@ def predict_pipeline(
             materialized once and shared. store_path must hold
             STORE_MONTHS_PLACEHOLDER, which is replaced by each entry to name its
             store.
+        geojson_fname: only compute the block's windows that intersect a feature of
+            this WGS84 GeoJSON file; the others count as filtered crops.
     """
     _run_block(materialize_only=False, **locals())
 
@@ -675,6 +720,7 @@ def materialize_pipeline(
     num_workers: int | None = None,
     upload_workers: int = 16,
     in_season_months: list[int] | None = None,
+    geojson_fname: str | None = None,
 ) -> None:
     """Only materialize one block's imagery into scratch_path.
 
@@ -703,6 +749,7 @@ def _run_block(
     scratch_path: str | None,
     upload_workers: int,
     in_season_months: list[int] | None,
+    geojson_fname: str | None,
     materialize_only: bool,
 ) -> None:
     """Validate the arguments and process the block, see predict_pipeline."""
@@ -759,6 +806,7 @@ def _run_block(
         num_workers=num_workers,
         upload_workers=upload_workers,
         in_season_months=in_season_months,
+        geojson_fname=geojson_fname,
         materialize_only=materialize_only,
     )
     if scratch_path is None:
@@ -862,6 +910,7 @@ def _process_block(
     num_workers: int | None,
     upload_workers: int,
     in_season_months: list[int] | None,
+    geojson_fname: str | None,
     materialize_only: bool,
 ) -> None:
     """Process one block using the given scratch dataset path.
@@ -885,6 +934,8 @@ def _process_block(
 
     wedge = get_zone_wedge(projection.crs, projection.x_resolution)
     kept_crops = list_kept_crops(projection, bounds, PATCH_SIZE, wedge=wedge)
+    if geojson_fname is not None:
+        kept_crops = _crops_in_geojson(projection, kept_crops, geojson_fname)
 
     dataset = Dataset(ds_path)
     window_time_range = _window_span(dataset, time_range)

@@ -361,6 +361,7 @@ def get_jobs(
     count: int | None = None,
     job_size: int = DEFAULT_JOB_SIZE,
     in_season_months: list[int] | None = None,
+    clip_windows_to_geojson: bool = False,
 ) -> list[list[str]]:
     """Get the prediction jobs for every uncompleted block.
 
@@ -389,6 +390,8 @@ def get_jobs(
             of PATCH_SIZE.
         in_season_months: compute in-season embeddings for these season lengths
             (see predict_pipeline); store_path must hold the months placeholder.
+        clip_windows_to_geojson: also skip each block's windows that miss every
+            feature of geojson_fname, not only blocks that miss them all.
 
     Returns:
         a list of worker argument lists, one per block.
@@ -427,6 +430,10 @@ def get_jobs(
         if in_season_months is None
         else ["--in_season_months", json.dumps(in_season_months)]
     )
+    if clip_windows_to_geojson:
+        if geojson_fname is None:
+            raise ValueError("clip_windows_to_geojson needs geojson_fname")
+        in_season_args += ["--geojson_fname", geojson_fname]
     return [
         [
             "--inputs",
@@ -480,6 +487,7 @@ def write_jobs(
     count: int | None = None,
     job_size: int = DEFAULT_JOB_SIZE,
     in_season_months: list[int] | None = None,
+    clip_windows_to_geojson: bool = False,
 ) -> None:
     """Enumerate blocks for one reference timestamp and write jobs to a Beaker queue.
 
@@ -510,6 +518,7 @@ def write_jobs(
         in_season_months: compute in-season embeddings for these season lengths,
             each into its own store (see predict_pipeline). store_path must hold the
             months placeholder, and every season's store must have the same years.
+        clip_windows_to_geojson: see get_jobs.
     """
     if in_season_months is None:
         store_paths = [store_path]
@@ -547,6 +556,7 @@ def write_jobs(
         count=count,
         job_size=job_size,
         in_season_months=in_season_months,
+        clip_windows_to_geojson=clip_windows_to_geojson,
     )
     # Shuffled so output appears across the world rather than zone by zone.
     random.shuffle(jobs)

@@ -351,3 +351,57 @@ def test_init_store_creates_one_20m_store_per_season(tmp_path: pathlib.Path) -> 
         transform = group.attrs["spatial:transform"]
         assert isinstance(transform, list) and transform[0] == 20
         assert zarr_store.get_store_years(str(tmp_path / name)) == [2021, 2022]
+
+
+def test_windows_outside_the_geojson_are_dropped(tmp_path: pathlib.Path) -> None:
+    """Only crops intersecting a feature survive, in their original order."""
+    from rslp.large_scale_embeddings.predict_pipeline import _crops_in_geojson
+
+    projection = Projection(CRS.from_epsg(32631), 10, -10)
+    # A small square around 3E 45N, the centre of zone 31.
+    feature = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [
+                    [2.99, 44.99],
+                    [3.01, 44.99],
+                    [3.01, 45.01],
+                    [2.99, 45.01],
+                    [2.99, 44.99],
+                ]
+            ],
+        },
+    }
+    fname = tmp_path / "aoi.geojson"
+    fname.write_text(json.dumps({"type": "FeatureCollection", "features": [feature]}))
+    # 3E 45N is about (500000, 4982950) m, i.e. pixel (50000, -498295) at 10 m.
+    inside = (49152, -499712, 51200, -497664)
+    far = (0, -499712, 2048, -497664)
+
+    assert _crops_in_geojson(projection, [far, inside], str(fname)) == [inside]
+
+
+def test_jobs_can_clip_windows_to_the_geojson(monkeypatch: pytest.MonkeyPatch) -> None:
+    """clip_windows_to_geojson forwards the footprint to predict."""
+    wj = sys.modules["rslp.large_scale_embeddings.write_jobs"]
+    projection = Projection(CRS.from_epsg(32631), 10, -10)
+    monkeypatch.setattr(
+        wj, "enumerate_blocks", lambda **kw: [(projection, (0, 0, 8192, 8192))]
+    )
+    common = dict(
+        inputs=INPUTS,
+        timestamp=T,
+        store_path="gs://b/fr_m{months}.zarr",
+        completed_path="/nonexistent/completed",
+        checkpoint_path="/checkpoint",
+        time_index=0,
+        geojson_fname="areas/fr.geojson",
+    )
+
+    (job,) = get_jobs(clip_windows_to_geojson=True, **common)  # type: ignore[arg-type]
+    assert job[job.index("--geojson_fname") + 1] == "areas/fr.geojson"
+    (job,) = get_jobs(**common)  # type: ignore[arg-type]
+    assert "--geojson_fname" not in job
