@@ -189,10 +189,45 @@ SHARED_LABELSETS = {
     "post_transition_pre_change_category": "pre_change_category",
 }
 
+# Land-use attributes of a point over a span of years, on positive and negative
+# points alike (favyen's Gemini-assisted attribute labels, 2026-12). For annotation
+# only: training ignores them, and the lab doesn't show them but keeps their values
+# when it saves a point. Values are packed into text (FIELDS.md in the lab):
+# - attr_status: labelset, confirmed or skip (looked at but not labeled).
+# - attr_period: the span the values describe, "2021-01-01/2025-12-31"; "none"
+#   below means none within it.
+# - attr_burned, attr_harvested, attr_tilled_or_planted: "none", "unknown" or
+#   comma-separated dates "2021-03-28,2022-07-06".
+# - attr_held_water: "none", "unknown" or comma-separated first/last episodes
+#   "2021-11-29/2021-12-09,2022-02-17/2024-03-18".
+# - attr_agriculture_type (none/pasture/crop_field/tree_crops/unknown) and
+#   attr_flooding_regime (permanent/annual/occasional/none/unknown): the state from
+#   each date on, "2021-01-02:crop_field,2023-08-30:none".
+# - attr_comment: free text.
+ATTRIBUTE_STATUS_FIELD = "attr_status"
+ATTRIBUTE_STATUSES = ("confirmed", "skip")
+ATTRIBUTE_FIELDS = (
+    ATTRIBUTE_STATUS_FIELD,
+    "attr_period",
+    "attr_burned",
+    "attr_harvested",
+    "attr_tilled_or_planted",
+    "attr_held_water",
+    "attr_agriculture_type",
+    "attr_flooding_regime",
+    "attr_comment",
+)
+
+# Every labelset field but point_type: {field: built-in labels}.
+LABELSET_FIELDS: dict[str, tuple[str, ...]] = {
+    **CATEGORY_FIELDS,
+    ATTRIBUTE_STATUS_FIELD: ATTRIBUTE_STATUSES,
+}
+
 # Positive point fields in v2 JSON order.
-POSITIVE_POINT_FIELDS = DATE_FIELDS + tuple(CATEGORY_FIELDS)
+POSITIVE_POINT_FIELDS = DATE_FIELDS + tuple(CATEGORY_FIELDS) + ATTRIBUTE_FIELDS
 # The only fields a negative point carries besides point_type.
-NEGATIVE_POINT_FIELDS = (TERMINAL_STATE_FIELD,)
+NEGATIVE_POINT_FIELDS = (TERMINAL_STATE_FIELD,) + ATTRIBUTE_FIELDS
 
 
 def point_fields(kind: str) -> tuple[str, ...]:
@@ -231,6 +266,15 @@ FIELD_DISPLAY_NAMES = {
     ),
     "same_change_category": "Same-change category (legacy)",
     "fine_change_category": "Fine change category (legacy)",
+    ATTRIBUTE_STATUS_FIELD: "Attributes: status",
+    "attr_period": "Attributes: period",
+    "attr_burned": "Attributes: burned",
+    "attr_harvested": "Attributes: harvested",
+    "attr_tilled_or_planted": "Attributes: tilled or planted",
+    "attr_held_water": "Attributes: held water",
+    "attr_agriculture_type": "Attributes: agriculture type",
+    "attr_flooding_regime": "Attributes: flooding regime",
+    "attr_comment": "Attributes: comment",
 }
 
 # All fields, in display order. point_type comes first so Studio's own map
@@ -262,15 +306,15 @@ LABEL_PALETTE = (
 
 
 def is_labelset_field(field_name: str) -> bool:
-    """Whether the field is a labelset (else it is a YYYY-MM-DD text field)."""
-    return field_name == POINT_TYPE_FIELD or field_name in CATEGORY_FIELDS
+    """Whether the field is a labelset (else a YYYY-MM-DD or attr_ text field)."""
+    return field_name == POINT_TYPE_FIELD or field_name in LABELSET_FIELDS
 
 
 def field_vocabulary(field_name: str) -> tuple[str, ...]:
     """The built-in labels for a labelset field."""
     if field_name == POINT_TYPE_FIELD:
         return (POSITIVE, NEGATIVE)
-    return CATEGORY_FIELDS[field_name]
+    return LABELSET_FIELDS[field_name]
 
 
 def labelset_owner(field_name: str) -> str:
@@ -304,7 +348,7 @@ def required_labels(entries: list[dict[str, Any]]) -> dict[str, list[str]]:
         ]
         for kind, point in points:
             for field_name in point_fields(kind):
-                if field_name not in CATEGORY_FIELDS:
+                if field_name not in LABELSET_FIELDS:
                     continue
                 value = point.get(field_name)
                 owner_labels = labels[labelset_owner(field_name)]

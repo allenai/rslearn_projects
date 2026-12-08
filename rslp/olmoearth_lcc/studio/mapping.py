@@ -102,7 +102,7 @@ def point_to_annotation_payload(
     Args:
         point: the v2 point dict.
         kind: POSITIVE or NEGATIVE. Negative points carry only
-            NEGATIVE_POINT_FIELDS (terminal_state).
+            NEGATIVE_POINT_FIELDS (terminal_state and the attr_ fields).
         field_ids: {field name: metadata field id}.
         label_ids: {field name: {label name: label id}}.
         task_id: the entry's task.

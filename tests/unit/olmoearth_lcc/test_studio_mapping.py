@@ -18,6 +18,7 @@ from rslp.olmoearth_lcc.studio.mapping import (
 )
 from rslp.olmoearth_lcc.studio.schema import (
     ALL_FIELDS,
+    ATTRIBUTE_FIELDS,
     NEGATIVE,
     POSITIVE,
     POST_CHANGE_CATEGORIES,
@@ -270,6 +271,32 @@ def test_terminal_state_round_trips_on_both_kinds() -> None:
     assert_entries_equal(studio.round_trip(0, entry), entry)
 
 
+def test_attributes_round_trip_on_both_kinds() -> None:
+    attributes = {
+        "attr_status": "confirmed",
+        "attr_period": "2021-01-01/2025-12-31",
+        "attr_burned": "none",
+        "attr_harvested": "2021-07-06,2022-07-06",
+        "attr_tilled_or_planted": "unknown",
+        "attr_held_water": "2021-11-29/2021-12-09,2022-02-17/2024-03-18",
+        "attr_agriculture_type": "2021-01-02:crop_field,2023-08-30:none",
+        "attr_flooding_regime": "2021-01-02:none",
+        "attr_comment": "edge of a field",
+    }
+    entry = make_entry(
+        positive_points=[
+            {"lon": 1.0, "lat": 2.0, "pre_category": "tree", **attributes}
+        ],
+        negative_points=[
+            {"lon": 3.0, "lat": 4.0, "terminal_state": "tree", **attributes},
+            {"lon": 5.0, "lat": 6.0, "attr_status": "skip"},
+        ],
+    )
+    studio = FakeStudio([entry])
+    assert_entries_equal(studio.round_trip(0, entry), entry)
+    assert not unmapped_point_keys(entry["negative_points"][0], NEGATIVE)
+
+
 def test_points_keep_creation_order_within_kind() -> None:
     entry = make_entry()
     studio = FakeStudio([entry])
@@ -319,8 +346,12 @@ def test_normalize_time_accepts_dates_and_offsets() -> None:
     assert normalize_time("2017-01-01T00:00:00+00:00") == "2017-01-01T00:00:00+00:00"
 
 
-def test_every_field_is_labelset_or_date() -> None:
-    assert [name for name in ALL_FIELDS if not is_labelset_field(name)] == [
+def test_every_field_is_labelset_date_or_attribute() -> None:
+    assert [
+        name
+        for name in ALL_FIELDS
+        if not is_labelset_field(name) and name not in ATTRIBUTE_FIELDS
+    ] == [
         "pre_change",
         "first_date_change_noticeable",
         "post_change",
