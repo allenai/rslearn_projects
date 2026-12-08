@@ -1,10 +1,26 @@
 """Create the forest loss driver classification dataset from OlmoEarth Studio labels.
 
 The dataset is built purely from the labels in Studio: for each labeled task in the
-registered Studio projects, we create a 128x128 window at 10 m/pixel in the UTM zone
+registered Studio projects, we create 128x128 windows at 10 m/pixel in the UTM zone
 appropriate for the location, and write a `label` vector layer containing the forest
 loss polygon and the label. The Sentinel-2 images are then obtained by the standard
 `rslearn dataset prepare` / `materialize` steps.
+
+The windows use the weekly (change alert style) layout of the model, which inputs 8
+weekly Sentinel-2 mosaics ending at a time R plus 4 60-day mosaics before them (see
+data/forest_loss_driver/20261208_weekly/README.md):
+
+- A train event gets one window named after the task, spanning from 7 weeks before to
+  8 weeks after the event. Its frequent (weekly) layer covers the window, so 8
+  consecutive weeks within it end 1 to 8 weeks after the event, and
+  ForestLossTimeSeriesSampler picks them at a random position.
+- A val event gets one window per post_weeks in VAL_POST_WEEKS, named
+  {task}_w{post_weeks}, spanning the 8 weeks before R = event + post_weeks weeks. These
+  are prediction windows, as at inference time.
+
+The pre_frequent layer covers the 4 weeks before the window (used when weeks are
+missing, like the recovery periods at inference time), and the infrequent layer ends 4
+weeks before the window start, i.e. 12 weeks before the end of a prediction window.
 
 Each label is resolved to the set of allowed leaves of ACA's label hierarchy (see
 rslp.forest_loss_driver.hierarchy), written as `leaf_labels`. Where the label also
@@ -15,7 +31,7 @@ Re-running the script is incremental: existing windows are skipped unless the St
 annotation has been updated since the window was created (or the label format has
 changed), in which case only the label layer is rewritten.
 
-See data/forest_loss_driver/20261120_hierarchy/README.md for usage.
+See data/forest_loss_driver/20261208_weekly/README.md for usage.
 """
 
 from __future__ import annotations
@@ -26,7 +42,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +72,13 @@ VAL_HASH_PREFIXES = frozenset({"0", "1", "2", "3"})
 # label rewritten even if the Studio annotation has not changed.
 LABEL_VERSION = 2
 LEVEL_FIELDS = ("level1", "level2", "level3", "level4")
+
+# The weekly window layout (see the module docstring).
+FREQUENT_PERIOD = timedelta(days=7)
+NUM_FREQUENT = 8
+# The latest time after the event that a train window covers.
+DETECTION_RANGE = NUM_FREQUENT * FREQUENT_PERIOD
+VAL_POST_WEEKS = (1, 2, 4, 8)
 
 # The legacy flat categories.
 CLASSES = hierarchy.LEGACY_CLASSES
@@ -252,19 +275,23 @@ class StudioProject:
 
 
 def _monocrop_project(
-    project_id: str, group: str, in_progress: bool = False
+    project_id: str, group: str, in_progress: bool = False, use_levels: bool = False
 ) -> StudioProject:
     return StudioProject(
         project_id=project_id,
         label_field="monoculture_tag",
         leaf_map=hierarchy.MONOCROP_LABEL_LEAVES,
         legacy_map=MONOCROP_LEGACY_LABEL_MAP,
-        use_levels=in_progress,
+        use_levels=use_levels or in_progress,
         required_task_status="reviewed" if in_progress else None,
         fixed_group=group,
     )
 
 
+# The ACA projects (Peru 7 through Validatetest) and Monocrop - Bolivia have the
+# level1-level4 fields since the Forest Loss Relabel 2026-12 project was synced back to
+# them (2026-12-08), so the relabeled annotations use the levels and the others fall
+# back to label_field.
 PROJECTS: tuple[StudioProject, ...] = (
     # Forest Loss Driver Peru 7: the original Peru labels (plus a few Brazil examples)
     # imported into Studio from the legacy rslearn dataset.
@@ -281,6 +308,7 @@ PROJECTS: tuple[StudioProject, ...] = (
             "brazil": "brazil_interesting",
             "peru": "peru_interesting",
         },
+        use_levels=True,
     ),
     # Forest Loss Driver Brazil 7 (phase 1).
     StudioProject(
@@ -289,6 +317,7 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_brazil_phase1": "20250428_brazil_phase1"},
+        use_levels=True,
     ),
     # Forest Loss Driver Colombia 7 (phase 1).
     StudioProject(
@@ -297,6 +326,7 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_colombia_phase1": "20250428_colombia_phase1"},
+        use_levels=True,
     ),
     # Forest Loss Driver Brazil 12 (phase 2).
     StudioProject(
@@ -305,6 +335,7 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_brazil_phase2": "20250428_brazil_phase2"},
+        use_levels=True,
     ),
     # Forest Loss Driver Colombia 12 (phase 2).
     StudioProject(
@@ -313,6 +344,7 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_colombia_phase2": "20250428_colombia_phase2"},
+        use_levels=True,
     ),
     # Forest Loss Driver Peru 20260112c.
     StudioProject(
@@ -321,6 +353,7 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20260112_peru": "20260112_peru"},
+        use_levels=True,
     ),
     # Validatetest: validation of the deployed model's outputs (Jul 2025 - Jun 2026)
     # across Brazil, Peru, Bolivia, Colombia, and Ecuador. The labeled category is in
@@ -332,6 +365,7 @@ PROJECTS: tuple[StudioProject, ...] = (
         legacy_map=FLAT_LABEL_MAP,
         fixed_group="20260821_validatetest",
         extra_fields=("category", "probs", "country", "estrato"),
+        use_levels=True,
     ),
     # Forest Loss Driver Validation 2026-09: events (Jan 2025 - Jul 2026) selected with
     # the 20260924 model, annotated with the new level1-level4 hierarchy. The
@@ -349,7 +383,9 @@ PROJECTS: tuple[StudioProject, ...] = (
     # Monocrop projects: agriculture events labeled with the crop type.
     _monocrop_project("30b9bbb2-1ac9-4cf6-baa5-1b77ce79881c", "monocrop_peru"),
     _monocrop_project("8188a029-fd50-4670-a6f2-243afc3e1b83", "monocrop_ecuador"),
-    _monocrop_project("dd3e9ecb-4060-4a9b-af71-05b4bf8ad747", "monocrop_bolivia"),
+    _monocrop_project(
+        "dd3e9ecb-4060-4a9b-af71-05b4bf8ad747", "monocrop_bolivia", use_levels=True
+    ),
     _monocrop_project("ffe01218-87d6-4ebe-85c8-70b5515b951a", "monocrop_phase2"),
     # Monocrop Validation 2026-10 also has the level1-level4 fields.
     _monocrop_project(
@@ -649,6 +685,41 @@ def get_label_properties(record: SelectedTask) -> dict[str, Any]:
     return properties
 
 
+@dataclass(frozen=True)
+class WindowSpec:
+    """The name, time range, and extra options of one window for an event."""
+
+    name: str
+    time_range: tuple[datetime, datetime]
+    options: dict[str, str] = field(default_factory=dict)
+
+
+def get_window_specs(record: SelectedTask) -> list[WindowSpec]:
+    """Get the windows to create for an event (see the module docstring)."""
+    event_time = record.time_range[0]
+    if record.split != "val":
+        return [
+            WindowSpec(
+                record.task_id,
+                (
+                    event_time - (NUM_FREQUENT - 1) * FREQUENT_PERIOD,
+                    event_time + DETECTION_RANGE,
+                ),
+            )
+        ]
+    specs = []
+    for post_weeks in VAL_POST_WEEKS:
+        end_time = event_time + post_weeks * FREQUENT_PERIOD
+        specs.append(
+            WindowSpec(
+                f"{record.task_id}_w{post_weeks}",
+                (end_time - NUM_FREQUENT * FREQUENT_PERIOD, end_time),
+                {"post_weeks": str(post_weeks)},
+            )
+        )
+    return specs
+
+
 def get_window_options(record: SelectedTask) -> dict[str, Any]:
     """Get the options to store in the window metadata."""
     return {
@@ -683,13 +754,15 @@ def write_label(window: Window, dataset: Dataset, record: SelectedTask) -> None:
 
 def create_window(
     record: SelectedTask,
+    spec: WindowSpec,
     dataset: Dataset,
     existing: Window | None = None,
 ) -> tuple[Window, str]:
-    """Create the window for the record, or update an existing window's label.
+    """Create one window for the record, or update an existing window's label.
 
     Args:
         record: the selected task.
+        spec: the window to create (from get_window_specs).
         dataset: the rslearn dataset.
         existing: the existing window with the same group and name, if any.
 
@@ -706,7 +779,7 @@ def create_window(
             and record.annotation_updated_time <= previous_updated_time
         ):
             return existing, "existing"
-        existing.options.update(get_window_options(record))
+        existing.options.update(get_window_options(record) | spec.options)
         existing.save()
         write_label(existing, dataset, record)
         return existing, "updated"
@@ -715,11 +788,11 @@ def create_window(
     window = Window(
         storage=dataset.storage,
         group=record.group,
-        name=record.task_id,
+        name=spec.name,
         projection=projection,
         bounds=bounds,
-        time_range=record.time_range,
-        options=get_window_options(record),
+        time_range=spec.time_range,
+        options=get_window_options(record) | spec.options,
         data_factory=dataset.window_data_storage_factory,
     )
     window.save()
@@ -801,9 +874,10 @@ def create_dataset(
             existing_windows[(window.group, window.name)] = window
     outcomes: Counter[str] = Counter()
     for record in tqdm.tqdm(records, desc="Creating windows"):
-        existing = existing_windows.get((record.group, record.task_id))
-        _, outcome = create_window(record, dataset, existing)
-        outcomes[outcome] += 1
+        for spec in get_window_specs(record):
+            existing = existing_windows.get((record.group, spec.name))
+            _, outcome = create_window(record, spec, dataset, existing)
+            outcomes[outcome] += 1
     summary["outcomes"] = dict(sorted(outcomes.items()))
     return summary
 
@@ -826,7 +900,7 @@ def main() -> None:
     parser.add_argument(
         "--config-path",
         type=Path,
-        default=Path("data/forest_loss_driver/20261120_hierarchy/config.json"),
+        default=Path("data/forest_loss_driver/20261208_weekly/config.json"),
         help="Dataset config copied to DS_PATH/config.json when it does not exist.",
     )
     parser.add_argument(

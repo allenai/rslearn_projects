@@ -11,7 +11,8 @@ an event is predicted with whatever weeks are available after it, up to 8.
 
 The windows, labels, and splits are the same as `20261120_hierarchy`, and the task and
 head are the same (22 leaves of the label hierarchy). The dataset is created from the
-`20261120_hierarchy` dataset with `rslp/forest_loss_driver/weekly_dataset.py`:
+`20261120_hierarchy` dataset with `rslp/forest_loss_driver/weekly_dataset.py` (removed after
+commit 8d3db736; `20261208_weekly` creates the weekly windows directly from Studio):
 
 - `frequent`: weekly mosaics covering the window time range.
 - `infrequent`: four 60-day mosaics ending at the window start.
