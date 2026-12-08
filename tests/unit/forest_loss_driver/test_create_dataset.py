@@ -18,7 +18,6 @@ from rslp.forest_loss_driver.create_dataset import (
     LABEL_VERSION,
     PERU_LEGACY_LABEL_MAP,
     PROJECTS,
-    PROJECTS_BY_ID,
     VAL_POST_WEEKS,
     StudioProject,
     assign_split,
@@ -59,7 +58,6 @@ LEVELS_PROJECT = StudioProject(
     label_field="validate",
     leaf_map=hierarchy.FLAT_LABEL_LEAVES,
     legacy_map=FLAT_LABEL_MAP,
-    use_levels=True,
     required_task_status="reviewed",
     fixed_group="20260929_validation",
 )
@@ -367,21 +365,17 @@ def test_get_window_specs_weekly_layout() -> None:
         assert spec.options == {"post_weeks": str(post_weeks)}
 
 
-def test_registered_aca_projects_use_levels() -> None:
-    # The relabeled annotations of these projects have level1-level4 values.
-    for project_id in [
-        "25dfbe5f-4349-4646-b250-508afb2d42ba",
-        "f56e41c6-83ab-4a7f-9b14-443391f9b2ba",
-        "a493cba0-466f-4604-8359-c437b78f7009",
-        "f8137f81-15ac-4f94-b0fd-8ce5f62a6f78",
-        "7732a6c0-cea0-46a5-9498-5d93eed51364",
-        "077f374b-2a72-45f4-9945-0290cc311201",
-        "1d3727e6-5844-4e89-87f1-c1147417e180",
-        "dd3e9ecb-4060-4a9b-af71-05b4bf8ad747",
-    ]:
-        project = PROJECTS_BY_ID[project_id]
-        assert project.use_levels
-        assert project.required_task_status is None
+def test_select_task_uses_levels_in_any_project() -> None:
+    # Levels take precedence over label_field in projects with a flat field too.
+    selected, reason = select_task(
+        FLAT_PROJECT,
+        _task(attributes={}),
+        [_annotation(labels={"validate": "road", "level1": "natural"})],
+    )
+    assert reason == "selected"
+    assert selected is not None
+    assert selected.raw_label == "natural"
+    assert "road" not in selected.leaves
 
 
 def test_create_window_writes_label_and_updates(tmp_path: Path) -> None:

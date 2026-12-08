@@ -189,12 +189,11 @@ class StudioProject:
     Args:
         project_id: the Studio project ID.
         label_field: the annotation metadata field containing the labeled category.
+            Annotations with any of the level1-level3 fields of the new hierarchy set
+            use the levels instead, so label_field is only a fallback for them.
         leaf_map: mapping from raw Studio label to the allowed leaves. Labels that are
             not in the map are skipped.
         legacy_map: mapping from raw Studio label to the legacy flat category.
-        use_levels: whether the annotations have the level1-level4 fields of the new
-            hierarchy. When any of level1-level3 is set, the levels take precedence and
-            label_field is only used as a fallback.
         required_task_status: if set, only use tasks with this status (e.g. only
             reviewed tasks in projects where annotation is in progress).
         group_map: mapping from the `group` task attribute (the group in the legacy
@@ -210,7 +209,6 @@ class StudioProject:
     label_field: str
     leaf_map: dict[str, frozenset[str]]
     legacy_map: dict[str, str]
-    use_levels: bool = False
     required_task_status: str | None = None
     group_map: dict[str, str] | None = None
     fixed_group: str | None = None
@@ -239,11 +237,10 @@ class StudioProject:
                 skipped, and reason is a short string describing the outcome.
         """
         levels: dict[str, str] = {}
-        if self.use_levels:
-            for name in LEVEL_FIELDS:
-                value = metadata_value(annotation, name)
-                if value is not None:
-                    levels[name] = value
+        for name in LEVEL_FIELDS:
+            value = metadata_value(annotation, name)
+            if value is not None:
+                levels[name] = value
 
         if any(name in levels for name in LEVEL_FIELDS[:3]):
             level_label = "/".join(
@@ -275,23 +272,23 @@ class StudioProject:
 
 
 def _monocrop_project(
-    project_id: str, group: str, in_progress: bool = False, use_levels: bool = False
+    project_id: str, group: str, in_progress: bool = False
 ) -> StudioProject:
     return StudioProject(
         project_id=project_id,
         label_field="monoculture_tag",
         leaf_map=hierarchy.MONOCROP_LABEL_LEAVES,
         legacy_map=MONOCROP_LEGACY_LABEL_MAP,
-        use_levels=use_levels or in_progress,
         required_task_status="reviewed" if in_progress else None,
         fixed_group=group,
     )
 
 
-# The ACA projects (Peru 7 through Validatetest) and Monocrop - Bolivia have the
-# level1-level4 fields since the Forest Loss Relabel 2026-12 project was synced back to
-# them (2026-12-08), so the relabeled annotations use the levels and the others fall
-# back to label_field.
+# The level1-level4 fields are used whenever an annotation has them: in Validation
+# 2026-09 and Monocrop Validation 2026-10 (annotated with the new hierarchy), and in the
+# ACA projects (Peru 7 through Validatetest) and Monocrop - Bolivia for the annotations
+# relabeled in Forest Loss Relabel 2026-12, which was synced back to them on 2026-12-08.
+# Other annotations use label_field.
 PROJECTS: tuple[StudioProject, ...] = (
     # Forest Loss Driver Peru 7: the original Peru labels (plus a few Brazil examples)
     # imported into Studio from the legacy rslearn dataset.
@@ -308,7 +305,6 @@ PROJECTS: tuple[StudioProject, ...] = (
             "brazil": "brazil_interesting",
             "peru": "peru_interesting",
         },
-        use_levels=True,
     ),
     # Forest Loss Driver Brazil 7 (phase 1).
     StudioProject(
@@ -317,7 +313,6 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_brazil_phase1": "20250428_brazil_phase1"},
-        use_levels=True,
     ),
     # Forest Loss Driver Colombia 7 (phase 1).
     StudioProject(
@@ -326,7 +321,6 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_colombia_phase1": "20250428_colombia_phase1"},
-        use_levels=True,
     ),
     # Forest Loss Driver Brazil 12 (phase 2).
     StudioProject(
@@ -335,7 +329,6 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_brazil_phase2": "20250428_brazil_phase2"},
-        use_levels=True,
     ),
     # Forest Loss Driver Colombia 12 (phase 2).
     StudioProject(
@@ -344,7 +337,6 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20250428_colombia_phase2": "20250428_colombia_phase2"},
-        use_levels=True,
     ),
     # Forest Loss Driver Peru 20260112c.
     StudioProject(
@@ -353,7 +345,6 @@ PROJECTS: tuple[StudioProject, ...] = (
         leaf_map=hierarchy.ACA_LABEL_LEAVES,
         legacy_map=ACA_LABEL_MAP,
         group_map={"20260112_peru": "20260112_peru"},
-        use_levels=True,
     ),
     # Validatetest: validation of the deployed model's outputs (Jul 2025 - Jun 2026)
     # across Brazil, Peru, Bolivia, Colombia, and Ecuador. The labeled category is in
@@ -365,7 +356,6 @@ PROJECTS: tuple[StudioProject, ...] = (
         legacy_map=FLAT_LABEL_MAP,
         fixed_group="20260821_validatetest",
         extra_fields=("category", "probs", "country", "estrato"),
-        use_levels=True,
     ),
     # Forest Loss Driver Validation 2026-09: events (Jan 2025 - Jul 2026) selected with
     # the 20260924 model, annotated with the new level1-level4 hierarchy. The
@@ -375,7 +365,6 @@ PROJECTS: tuple[StudioProject, ...] = (
         label_field="validate",
         leaf_map=hierarchy.FLAT_LABEL_LEAVES,
         legacy_map=FLAT_LABEL_MAP,
-        use_levels=True,
         required_task_status="reviewed",
         fixed_group="20260929_validation",
         extra_fields=("country",),
@@ -383,11 +372,9 @@ PROJECTS: tuple[StudioProject, ...] = (
     # Monocrop projects: agriculture events labeled with the crop type.
     _monocrop_project("30b9bbb2-1ac9-4cf6-baa5-1b77ce79881c", "monocrop_peru"),
     _monocrop_project("8188a029-fd50-4670-a6f2-243afc3e1b83", "monocrop_ecuador"),
-    _monocrop_project(
-        "dd3e9ecb-4060-4a9b-af71-05b4bf8ad747", "monocrop_bolivia", use_levels=True
-    ),
+    _monocrop_project("dd3e9ecb-4060-4a9b-af71-05b4bf8ad747", "monocrop_bolivia"),
     _monocrop_project("ffe01218-87d6-4ebe-85c8-70b5515b951a", "monocrop_phase2"),
-    # Monocrop Validation 2026-10 also has the level1-level4 fields.
+    # Monocrop Validation 2026-10: only reviewed tasks (annotation is in progress).
     _monocrop_project(
         "9241501a-5fa6-49e1-a1aa-dafafe24d70b",
         "monocrop_validation_202610",
