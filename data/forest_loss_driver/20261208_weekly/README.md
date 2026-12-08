@@ -25,7 +25,8 @@ Dataset layers (`config.json`):
 - `infrequent`: the latest 4 non-empty 60-day mosaics among the 8 periods ending 4 weeks
   before the window start.
 
-Windows (same events and splits as `20261205_weekly`, apart from label changes):
+Windows (6,782 events: the `20261205_weekly` events with the same splits, with 427
+relabeled and 8 rejected events, plus 493 events of Monocrop Validation 2026-10):
 
 - Train events: one window from 7 weeks before to 8 weeks after the event.
   `ForestLossTimeSeriesSampler` (`rslp/forest_loss_driver/sampler.py`) with
@@ -45,3 +46,19 @@ python -m rslp.forest_loss_driver.create_dataset \
 rslearn dataset prepare --root [DS_PATH] --workers 64
 rslearn dataset materialize --root [DS_PATH] --workers 64 --no-use-initial-job
 ```
+
+Results (2026-12-08, 2,808 val windows = 702 events x post_weeks; best.ckpt by
+val_set_accuracy, epoch 5; set accuracy vs the `20261205_weekly` best.ckpt on the same
+windows and v2 labels, with paired bootstrap 95% CIs):
+
+| post_weeks | 20261205 | v2 | diff (95% CI) |
+|---|---|---|---|
+| 1 | 0.577 | 0.620 | +0.043 (+0.009, +0.078) |
+| 2 | 0.583 | 0.610 | +0.027 (-0.009, +0.063) |
+| 4 | 0.598 | 0.598 | +0.000 (-0.036, +0.036) |
+| 8 | 0.583 | 0.610 | +0.027 (-0.010, +0.063) |
+
+The gain comes from the 39 relabeled val events (about +0.15 to +0.26) and the 80 new
+Monocrop Validation events (about +0.18), which the previous model was not trained on.
+On the 583 val events with unchanged labels the two models are about the same (-0.034
+to +0.010, all CIs include 0).
