@@ -78,7 +78,6 @@ python -m olmoearth_projects.main projects.forest_loss_driver extract_alerts \
     --extract_alerts_args.prediction_utc_time=2026-01-01T00:00:00+00:00 \
     --extract_alerts_args.days=1461 \
     --extract_alerts_args.slice_days=90 \
-    --extract_alerts_args.smooth_polygons=false \
     --extract_alerts_args.workers=64 \
     --extract_alerts_args.country_data_path=/weka/dfive-default/rslearn-eai/artifacts/natural_earth_countries/20240830/ne_10m_admin_0_countries.shp \
     --extract_alerts_args.out_fname=/weka/.../20260622_monocrop_setup/predictions_2022_to_2025/prediction_request_geometry.geojson
@@ -92,9 +91,9 @@ python -m olmoearth_projects.main projects.forest_loss_driver extract_alerts \
   components against a previous run. To cap instead, add
   `--extract_alerts_args.max_number_of_events=2000` (the first run used `2000`,
   producing ~130k events total).
-- `smooth_polygons=false` disables the 1-pixel buffer + simplify, keeping the raw,
-  blocky pixel-edge outline of each event. Drop it (default `true`) to get the rounded /
-  simplified shapes.
+- Event polygons follow the GLAD pixel edges. The original run was made before
+  olmoearth_projects removed its `smooth_polygons` option, so its polygons were
+  buffered by 1 pixel and simplified (see `--regen` in step 4).
 
 Output: a single `prediction_request_geometry.geojson` with one **polygon** feature per
 event and properties `center_pixel`, `tif_fname`, `oe_start_time`, `oe_end_time`,
@@ -143,12 +142,11 @@ the AOI definitions, and produces the final annotation sets. It:
 
 1. **Restores polygons**: matches each Studio result point back to its original polygon
    by nearest centroid (an exact match, since simplification used the centroid) and
-   copies `new_label`/`probs` onto the polygon. If `--regen` is given (a non-smoothed
-   `prediction_request_geometry.geojson`, e.g. from re-running step 1 with
-   `smooth_polygons=false`), each event's polygon geometry is replaced by the matching
-   one from that file (matched by `(tif_fname, center_pixel)`); unmatched events keep
-   their smoothed geometry. All other attributes still come from the per-batch orig
-   files.
+   copies `new_label`/`probs` onto the polygon. If `--regen` is given (a pixel-edge
+   `prediction_request_geometry.geojson`, e.g. from re-running step 1), each event's
+   polygon geometry is replaced by the matching one from that file (matched by
+   `(tif_fname, center_pixel)`); unmatched events keep their smoothed geometry. All
+   other attributes still come from the per-batch orig files.
 2. **Filters per AOI**: keeps agriculture polygons whose centroid is inside each AOI and
    writes, per AOI:
    - `{AOI}_agriculture.geojson` — up to `--sample-agriculture` (default 2000) polygons.
