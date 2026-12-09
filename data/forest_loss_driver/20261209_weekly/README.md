@@ -79,4 +79,20 @@ python -m rslp.main common beaker_train \
 
 ## Results
 
-To be filled in after training.
+2026-12-09 run (best checkpoint at epoch 9, pooled `val_set_accuracy` 0.616; validation
+loss rises after the first few epochs while set accuracy plateaus). Accuracy on the val
+windows by `post_weeks` (702 events each):
+
+| post_weeks | set | leaf | level1 | level2 | legacy |
+|---|---|---|---|---|---|
+| 1 | 0.618 | 0.570 | 0.840 | 0.729 | 0.814 |
+| 2 | 0.614 | 0.563 | 0.840 | 0.726 | 0.816 |
+| 4 | 0.618 | 0.567 | 0.849 | 0.726 | 0.820 |
+| 8 | 0.613 | 0.565 | 0.852 | 0.737 | 0.816 |
+
+Compared with the previous weekly model, which used up to 4 earlier fallback weeks when
+weeks had no images (each model on its own inference-matching windows of the same
+events), set accuracy is -0.001, +0.004, +0.020, and +0.003 at post_weeks 1, 2, 4, and 8,
+with every 95% CI including 0. On the 105 val windows (about 4%) whose 8 weeks have only 7
+images, where the previous model used a fallback week instead, set accuracy is lower by
+0.105 (95% CI -0.171 to -0.048, pooled over post_weeks).
