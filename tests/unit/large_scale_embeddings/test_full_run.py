@@ -62,6 +62,7 @@ COMMON: dict[str, Any] = {
         image_name="user/image", cluster=["ai2/jupiter"], batch_size=128
     ),
     "model_url": "https://example.invalid/model",
+    "license_url": "https://example.invalid/license",
     "matryoshka_dims": [128, 64],
     "source_data": ["https://example.invalid/s2"],
     "pca": PcaConfig(
@@ -97,7 +98,7 @@ def test_predict_shortfall_stops_the_pipeline(monkeypatch: pytest.MonkeyPatch) -
 def test_a_missing_basis_stops_the_run_before_any_work(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Predict renders with the basis as it goes, so it must exist before predict."""
+    """The basis must exist before predict, so a missing one fails before any work."""
     calls: list[str] = []
     monkeypatch.setattr(run_all_mod, "init_store", lambda **kw: calls.append("init"))
     monkeypatch.setattr(
@@ -110,8 +111,8 @@ def test_a_missing_basis_stops_the_run_before_any_work(
     assert calls == [], "no store or stage may be touched without a basis"
 
 
-def test_predict_is_handed_the_pca_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The predict stage renders the UTM pyramid only if it receives the pca paths."""
+def test_predict_is_not_handed_the_pca_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Predict writes embeddings only; the UTM pyramid comes from the render stage."""
     seen: dict[str, Any] = {}
     monkeypatch.setattr(run_all_mod, "init_store", lambda **kw: None)
     monkeypatch.setattr(run_all_mod, "init_pca_store", lambda **kw: None)
@@ -124,9 +125,7 @@ def test_predict_is_handed_the_pca_config(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(run_all_mod, "annotate_pca_store", lambda **kw: None)
 
     run_all_mod.run_all(**COMMON, skip_web_pca=True)
-    assert seen["predict"]["pca"] == COMMON["pca"]
-    # Everything was rendered inline, so the sweep had nothing to drive.
-    assert run_all_mod.STAGE_RENDER_UTM_PCA not in seen
+    assert "pca" not in seen["predict"]
 
 
 def test_render_shortfall_stops_before_annotating(
@@ -299,7 +298,7 @@ def test_skip_pca_stops_after_predict(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         run_all_mod,
         "supervise",
-        lambda **kw: calls.append(f"supervise:{kw['stage']}:{kw['pca']}"),
+        lambda **kw: calls.append(f"supervise:{kw['stage']}:{kw.get('pca')}"),
     )
     _stub_paths(monkeypatch, exists=True, artifact=False)
     monkeypatch.setattr(run_all_mod, "get_jobs", lambda **kw: [])

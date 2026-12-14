@@ -1,10 +1,10 @@
 """Drive the whole embedding flow as one Beaker job.
 
 The global PCA basis must exist before the run starts: olmoearth_run's
-``embedding_pca.pkl`` for this model, fitted with its ``fit-embedding-pca``. Predict then renders each block's UTM false-color pyramid as it writes the
-embeddings, so the separate render stage is only a sweep for blocks predicted without
-it. The web pyramid still runs after everything else, since each zoom is built from the
-one below. Running these by hand means several invocations with a human holding the
+``embedding_pca.pkl`` for this model, fitted with its ``fit-embedding-pca``. Predict
+writes the embeddings, the render stage reads them back into the UTM false-color
+pyramid, and the web pyramid runs after everything else, since each zoom is built from
+the one below. Running these by hand means several invocations with a human holding the
 ordering in their head, and the intermediate states are where mistakes hide.
 
 So this owns the ordering, and refuses to advance on partial input. Every step is
@@ -27,6 +27,7 @@ from beaker import (
 )
 from upath import UPath
 
+from rslp.large_scale_embeddings.pca_store import init_pca_store
 from rslp.large_scale_embeddings.predict_pipeline import EmbeddingInputs
 from rslp.large_scale_embeddings.render_pca import annotate_pca_store, get_render_jobs
 from rslp.large_scale_embeddings.render_web_pca import get_web_jobs, init_web_store
@@ -47,10 +48,7 @@ from rslp.large_scale_embeddings.supervise import (
     DEFAULT_WORKER_ENV_VARS as SUPERVISE_WORKER_ENV_VARS,
 )
 from rslp.large_scale_embeddings.write_jobs import get_jobs, init_store
-from rslp.large_scale_embeddings.zarr_store import (
-    init_pca_store,
-    source_data_for,
-)
+from rslp.large_scale_embeddings.zarr_store import source_data_for
 from rslp.log_utils import get_logger
 from rslp.utils.beaker import (
     DEFAULT_BUDGET,
@@ -103,6 +101,7 @@ def run_all(
     worker: WorkerConfig,
     pca: PcaConfig,
     model_url: str,
+    license_url: str,
     matryoshka_dims: list[int],
     source_data: list[str] | None = None,
     cycle: CycleConfig | None = None,
@@ -115,7 +114,7 @@ def run_all(
     web_min_zoom: int = 8,
     web_max_zoom: int = 14,
 ) -> None:
-    """Run init_store, predict (with the UTM pca render), annotate and web to completion.
+    """Run init_store, predict, the UTM pca render, annotate and web to completion.
 
     Args:
         inputs: which input variant to use.
@@ -131,7 +130,7 @@ def run_all(
         model_url: what produced these embeddings, recorded as geoemb:model. No
             default: a store built from a training checkpoint must not inherit the
             released model's URL and claim to be the release.
-            Defaults to the released encoder these embeddings come from.
+        license_url: URL of the license text, recorded under the license convention.
         source_data: URLs of the source datasets. Derived from `inputs` if unset.
         cycle: loop pacing for the predict and render stages. See `CycleConfig`.
         aoi: the ground to cover. See `AoiConfig`.
@@ -174,8 +173,8 @@ def run_all(
             require_config(pca.store_path, "pca.store_path", "run_all"),
             require_config(pca.completed_path, "pca.completed_path", "run_all"),
         )
-        # Checked before any work: predict renders with this basis as it goes, and the
-        # basis defines what every rendered pixel means, so it cannot be fitted later.
+        # Checked before any work, so a missing basis fails now rather than after
+        # predict. The basis defines what every rendered pixel means.
         if not UPath(pca_paths[0]).exists():
             raise RuntimeError(
                 f"pca artifact {pca_paths[0]} does not exist; fit the global basis "
@@ -190,10 +189,11 @@ def run_all(
             store_path=store_path,
             years=years,
             model_url=model_url,
+            license_url=license_url,
             source_data=source_data,
             zone_numbers=aoi.zone_numbers,
             matryoshka_dims=matryoshka_dims,
-            latent_patch_size=model.latent_patch_size or model.patch_size,
+            location_query_patch_size=model.location_query_patch_size,
         )
     if pca_paths is not None and not UPath(pca_paths[1]).exists():
         if skip_render_pca:
@@ -206,6 +206,7 @@ def run_all(
             zone_numbers=aoi.zone_numbers or list(range(1, 61)),
             years=years,
             model_url=model_url,
+            license_url=license_url,
             source_data=source_data,
             resolution=10,
             tile_size=32768,
@@ -229,7 +230,6 @@ def run_all(
             stage=STAGE_PREDICT,
             cycle=cycle,
             aoi=aoi,
-            pca=None if pca_paths is None else pca,
         )
         _require_no_predict_jobs(
             inputs=inputs,
@@ -245,9 +245,7 @@ def run_all(
         return
     artifact_path, pca_store_path, pca_completed_path = pca_paths
 
-    # Predict already rendered every block it wrote with the basis above, so this only
-    # finds blocks predicted without it, such as ones from an earlier skip_pca run.
-    logger.info("step 2/4: render_pca sweep into %s", pca_store_path)
+    logger.info("step 2/4: render_pca into %s", pca_store_path)
     if skip_render_pca:
         # The check below enumerates every marker in the shared directory, so like the
         # stage itself it cannot stand in for a region once a second one is building.
@@ -400,9 +398,10 @@ def _require_no_predict_jobs(
             checkpoint_path=model.checkpoint_path,
             time_index=time_index,
             patch_size=model.patch_size,
+            location_query_patch_size=model.location_query_patch_size,
             window_size=model.window_size,
             overlap_size=model.overlap_size,
-            compile_model=model.compile_model,
+            context_pixels=model.context_pixels,
             geojson_fname=aoi.geojson_fname,
             epsg_code=aoi.epsg_code,
             wgs84_bounds=aoi.wgs84_bounds,

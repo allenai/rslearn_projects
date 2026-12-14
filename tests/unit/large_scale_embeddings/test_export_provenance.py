@@ -10,8 +10,8 @@ import shapely
 from rslp.large_scale_embeddings.export_provenance import (
     _split_antimeridian,
     export_provenance,
+    store_grid_origin,
 )
-from rslp.large_scale_embeddings.render_web_pca import UTM_ORIGIN_X, UTM_ORIGIN_Y
 
 CRS = "EPSG:32631"
 S2_FOOTPRINT = "POLYGON ((0.4 47.7, 0.8 48.6, 1.2 48.6, 1.1 47.6, 0.4 47.7))"
@@ -155,8 +155,14 @@ def test_window_key_is_the_zarr_shard(tmp_path: pathlib.Path) -> None:
     )
     (window,) = pq.read_table(out / "windows" / "2025.parquet").to_pylist()
     span = 2048 * 10
-    assert window["utm_xmin"] == UTM_ORIGIN_X + window["col"] * span
-    assert window["utm_ymax"] == UTM_ORIGIN_Y - window["row"] * span
+    origin_x, origin_y = store_grid_origin()
+    assert window["utm_xmin"] == origin_x + window["col"] * span
+    assert window["utm_ymax"] == origin_y - window["row"] * span
+
+
+def test_store_grid_origin_matches_the_v1_3_store() -> None:
+    """Window ids name shards of the released store, whose zones all start here."""
+    assert store_grid_origin() == (0, 9502720)
 
 
 def test_window_scenes_are_sorted_by_zone_then_window(tmp_path: pathlib.Path) -> None:
@@ -411,7 +417,7 @@ def test_scenes_resolve_to_the_public_providers_the_config_allows(
 
 
 def test_landsat_links_to_the_usgs_catalog() -> None:
-    """Landsat read from Google's bucket is catalogued by USGS, not by the service."""
+    """Landsat read from Google's bucket is cataloged by USGS, not by the service."""
     module = sys.modules["rslp.large_scale_embeddings.export_provenance"]
     vendor_id = "LC08_L1GT_001004_20250404_20250411_02_T2"
     assert module._stac_item_url(

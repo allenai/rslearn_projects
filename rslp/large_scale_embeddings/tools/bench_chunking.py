@@ -52,7 +52,6 @@ from zarr.storage import FsspecStore
 
 from rslp.large_scale_embeddings.predict_pipeline import EmbeddingInputs
 from rslp.large_scale_embeddings.zarr_store import (
-    DEFAULT_MODEL_URL,
     DEFAULT_SHARD_SIZE,
     DEFAULT_ZSTD_LEVEL,
     EMBEDDINGS_ARRAY,
@@ -580,7 +579,8 @@ def measure(
 def build_variants(
     source_store_path: str,
     out_prefix: str,
-    model_url: str = DEFAULT_MODEL_URL,
+    model_url: str,
+    license_url: str,
     source_data: list[str] | None = None,
     zone_number: int = SOURCE_ZONE,
     block_shards: int = BLOCK_SHARDS,
@@ -597,6 +597,7 @@ def build_variants(
         source_store_path: a finished store to copy from.
         out_prefix: directory to create the variant stores under.
         model_url: passed through to the variants' metadata.
+        license_url: passed through to the variants' metadata.
         source_data: passed through to the variants' metadata.
         zone_number: UTM zone to copy.
         block_shards: edge of the block to copy, in shards.
@@ -636,6 +637,7 @@ def build_variants(
                 zone_numbers=[zone_number],
                 years=[2000],
                 model_url=model_url,
+                license_url=license_url,
                 source_data=(
                     source_data
                     if source_data is not None

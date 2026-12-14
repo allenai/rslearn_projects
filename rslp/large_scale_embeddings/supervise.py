@@ -25,7 +25,6 @@ terminates if it overruns its budget.
 import json
 import multiprocessing
 import random
-import shlex
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -52,6 +51,7 @@ from upath import UPath
 
 import rslp.common.worker
 from rslp.large_scale_embeddings.pca import PcaArtifact
+from rslp.large_scale_embeddings.pca_store import DEFAULT_PCA_MAX_LEVEL
 from rslp.large_scale_embeddings.predict_pipeline import (
     EMBEDDING_DIM,
     PREFETCH,
@@ -61,10 +61,7 @@ from rslp.large_scale_embeddings.render_pca import get_render_jobs
 from rslp.large_scale_embeddings.render_web_pca import get_web_jobs
 from rslp.large_scale_embeddings.status_page import publish_status
 from rslp.large_scale_embeddings.write_jobs import get_jobs
-from rslp.large_scale_embeddings.zarr_store import (
-    DEFAULT_PCA_MAX_LEVEL,
-    get_store_years,
-)
+from rslp.large_scale_embeddings.zarr_store import get_store_years
 from rslp.log_utils import get_logger
 from rslp.utils.beaker import (
     DEFAULT_BUDGET,
@@ -305,22 +302,17 @@ class ModelConfig:
     """
 
     checkpoint_path: str
-    patch_size: int = 1
-    # Pixels per output embedding, or None to follow patch_size. A pix512 model
-    # tokenizes at 2 and still emits one embedding per pixel, so the store grid and
-    # the merger follow this rather than the token size.
-    latent_patch_size: int | None = None
-    window_size: int = 16
-    overlap_size: int = 4
-    compile_model: bool = True
-    # Run each crop as one seam-free forward instead of tiling it into training-size
-    # windows. Needs batch_size 1, a large window_size, and NATTEN in the image on H100.
-    searchlight: bool = False
+    # The encoder's token size.
+    patch_size: int = 2
+    # Input pixels per output embedding. The store grid and the merger follow this
+    # rather than the token size: a model can tokenize at 2 and still emit one
+    # embedding per pixel.
+    location_query_patch_size: int = 1
+    window_size: int = 480
+    overlap_size: int = 32
     # Imagery margin around each window that is read but not written, so window edges
-    # see context from both sides. Sent to workers with their own args, not in queue
-    # entries, so workers on an older image keep running entries unpadded rather than
-    # failing on an argument they do not know; each marker records what was used.
-    context_pixels: int = 0
+    # see context from both sides. Each marker records what was used.
+    context_pixels: int = 48
 
 
 @dataclass
@@ -522,11 +514,7 @@ def _year_blocks_fname(aoi: AoiConfig, year: int) -> str | None:
 
 @dataclass
 class PcaConfig:
-    """Paths and levels for the render stages.
-
-    Given to the predict stage with `artifact_path` set, predict also renders the UTM
-    pyramid as it writes each block, from embeddings it already holds in memory.
-    """
+    """Paths and levels for the render stages, which run after predict."""
 
     artifact_path: str | None = None
     store_path: str | None = None
@@ -829,7 +817,7 @@ def _require_basis(artifact_path: str) -> None:
     model loads fine and only fails, or silently mis-colors, once projected.
 
     Args:
-        artifact_path: the artifact predict will render with.
+        artifact_path: the artifact the render stage projects with.
 
     Raises:
         ValueError: if it is missing or was fitted on a different embedding width.
@@ -2165,7 +2153,7 @@ def _run_cycle(
                 ),
                 # The store grid follows pixels per embedding, not the token size: a
                 # pix512 model tokenizes at 2 but writes one embedding per pixel.
-                patch_size=config.model.latent_patch_size or config.model.patch_size,
+                patch_size=config.model.location_query_patch_size,
                 max_level=config.pca.max_level,
             )
         )
@@ -2192,21 +2180,16 @@ def _run_cycle(
                     checkpoint_path=config.model.checkpoint_path,
                     time_index=store_years.index(year),
                     patch_size=config.model.patch_size,
-                    latent_patch_size=config.model.latent_patch_size,
+                    location_query_patch_size=config.model.location_query_patch_size,
                     window_size=config.model.window_size,
                     overlap_size=config.model.overlap_size,
-                    compile_model=config.model.compile_model,
-                    searchlight=config.model.searchlight,
+                    context_pixels=config.model.context_pixels,
                     epsg_code=config.aoi.epsg_code,
                     wgs84_bounds=config.aoi.wgs84_bounds,
                     geojson_fname=config.aoi.geojson_fname,
                     blocks_fname=_year_blocks_fname(config.aoi, year),
                     job_size=config.aoi.job_size,
                     enumeration_cache_dir=config.cycle.enumeration_cache_dir,
-                    pca_artifact_path=config.pca.artifact_path,
-                    pca_store_path=config.pca.store_path,
-                    pca_completed_path=config.pca.completed_path,
-                    pca_max_level=config.pca.max_level,
                 )
             )
     result.value = len(remaining)
@@ -2269,14 +2252,9 @@ def _run_cycle(
                 idle_timeout=config.worker.idle_seconds,
                 drain_path=drain_path,
                 name_prefix=worker_name_prefix(queue_name),
+                worker_args=_worker_extra_args(config),
                 extra_env_vars={
                     "OEDATASETS_API_URL": config.worker.datasets_api_url,
-                    # Prepended, so anything the caller passes in env_vars still wins:
-                    # the worker appends these to each entry and the last value is the
-                    # one jsonargparse keeps.
-                    rslp.common.worker.WORKER_EXTRA_ARGS_ENV: shlex.join(
-                        _worker_extra_args(config)
-                    ),
                     **(config.worker.env_vars or {}),
                 },
                 extra_env_secrets={
@@ -2312,7 +2290,7 @@ def _run_cycle(
         def min_runtime_for(seconds: int | None) -> timedelta:
             """A tier's guaranteed runtime, falling back to the worker default."""
             if seconds is None:
-                return rslp.common.worker.DEFAULT_WORKER_MIN_RUNTIME
+                return rslp.common.worker.DEFAULT_MIN_RUNTIME
             return timedelta(seconds=seconds)
 
         if urgent:
@@ -2425,10 +2403,7 @@ def _worker_extra_args(config: SuperviseConfig) -> list[str]:
     Returns:
         the arguments, as a list.
     """
-    args = ["--batch_size", str(config.worker.batch_size)]
-    if config.model.context_pixels:
-        args += ["--context_pixels", str(config.model.context_pixels)]
-    return args
+    return ["--batch_size", str(config.worker.batch_size)]
 
 
 def launch_supervisor(
@@ -2578,6 +2553,10 @@ def supervise(
                 f"stage {STAGE_RENDER_UTM_PCA} requires {', '.join(missing)}; fit the "
                 "basis with olmoearth_run's fit-embedding-pca first"
             )
+        # Every worker would fail on its first block; say so once, here.
+        _require_basis(
+            require_config(config.pca.artifact_path, "pca.artifact_path", stage)
+        )
     status = config.status
     if status.path is not None:
         if stage != STAGE_PREDICT:
@@ -2588,9 +2567,6 @@ def supervise(
                 f"status.path {status.path} is inside store_path {store_path}; put it "
                 "beside the store so the archive holds only data"
             )
-    if stage == STAGE_PREDICT and config.pca.artifact_path is not None:
-        # Every worker would fail on its first block; say so once, here.
-        _require_basis(config.pca.artifact_path)
 
     # "spawn" rather than the default fork: the child creates gRPC channels, and
     # forking a process that may already hold them is a known source of hangs.

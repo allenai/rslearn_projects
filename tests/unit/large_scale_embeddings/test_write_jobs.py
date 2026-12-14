@@ -1,18 +1,20 @@
 """Unit tests for rslp.large_scale_embeddings.write_jobs."""
 
+import importlib
 import json
 import pathlib
 from datetime import UTC, datetime
 
+import pytest
 import shapely
+from rasterio.crs import CRS
 from rslearn.const import WGS84_PROJECTION
 from rslearn.utils.geometry import Projection, STGeometry
 
 from rslp.large_scale_embeddings.predict_pipeline import EmbeddingInputs
 from rslp.large_scale_embeddings.write_jobs import get_jobs
 
-# Around Kenya: spans the equator (so both northern and southern UTM zones) and
-# starts exactly at the boundary between UTM zones 36 and 37.
+# Around Kenya: spans the equator and starts at the zone 36/37 boundary.
 WGS84_BOUNDS = (36.0, -2.0, 38.0, 1.0)
 
 TIMESTAMP = datetime(2025, 1, 1, tzinfo=UTC)
@@ -31,8 +33,7 @@ def test_get_jobs_wgs84_bounds(tmp_path: pathlib.Path) -> None:
     )
     assert len(jobs) > 0
 
-    # Kept tiles are filtered by the bounding box of the reprojected user bounds, so
-    # they can extend a bit past the exact WGS84 box; allow a margin.
+    # Blocks are filtered by the reprojected bounding box, so allow a margin.
     padded_query_shp = shapely.box(*WGS84_BOUNDS).buffer(0.5)
 
     seen_epsg_codes = set()
@@ -54,31 +55,19 @@ def test_get_jobs_wgs84_bounds(tmp_path: pathlib.Path) -> None:
         )
         assert tile_geom.shp.intersects(padded_query_shp)
 
-    # The bounds span lon 36-38 and lat -2 to 1, so tiles should be limited to UTM
-    # zones 36 and 37. Zone 36 only touches at lon=36 exactly so it may or may not
-    # contribute tiles. Every zone is stored in its *northern* CRS, so no 327NN code
-    # should ever appear even though the bounds reach 2 degrees south.
+    # Zone 36 only touches lon 36, and every zone uses its northern CRS.
     assert seen_epsg_codes <= {32636, 32637}
     assert 32637 in seen_epsg_codes
 
-    # Both hemispheres still have to be covered; they now differ by the sign of the
-    # pixel row rather than by EPSG code. Pixel y runs southward from a negative origin,
-    # so y < 0 is north of the equator and y > 0 is south of it.
+    # Pixel y < 0 is north of the equator, y > 0 south of it.
     zone_37_bounds = [b for epsg, b in seen_bounds if epsg == 32637]
     assert any(b[1] < 0 for b in zone_37_bounds), "no tile north of the equator"
     assert any(b[3] > 0 for b in zone_37_bounds), "no tile south of the equator"
 
 
 def test_get_jobs_geojson(tmp_path: pathlib.Path) -> None:
-    """Jobs limited by a GeoJSON file only cover tiles intersecting its features.
-
-    One feature spans many UTM zones, which exercises the per-zone clipping (naively
-    reprojecting the whole shape into every zone fails or yields meaningless bounds).
-    """
-    # A wide feature across the US at lat 40-45 (all land), spanning from the
-    # midpoint of UTM zone 11 (-117) to the midpoint of UTM zone 15 (-93) so it
-    # comfortably covers exactly zones 11 through 15, and a small polygon near
-    # Nairobi (~36.8E, -1.3S, in UTM zone 37S).
+    """Jobs limited by a GeoJSON file only cover blocks intersecting its features."""
+    # A feature spanning UTM zones 11 to 15, and one near Nairobi in zone 37.
     wide_shp = shapely.box(-117.0, 40.0, -93.0, 45.0)
     nairobi_shp = shapely.box(36.6, -1.4, 36.9, -1.2)
     feature_collection = {
@@ -107,8 +96,7 @@ def test_get_jobs_geojson(tmp_path: pathlib.Path) -> None:
     )
     assert len(jobs) > 0
 
-    # Tiles intersect the features in projected coordinates, so allow a margin for
-    # reprojection error when checking in WGS84.
+    # Allow a margin for reprojection error.
     padded_query_shp = shapely.union_all([wide_shp, nairobi_shp]).buffer(0.5)
 
     seen_epsg_codes = set()
@@ -125,20 +113,14 @@ def test_get_jobs_geojson(tmp_path: pathlib.Path) -> None:
         )
         assert tile_geom.shp.intersects(padded_query_shp)
 
-    # The wide feature yields tiles in exactly zones 11-15 north, and the Nairobi
-    # feature in zone 37 south.
-    # Nairobi is ~1.3 degrees south, but zone 37 is stored in its northern CRS, so it
-    # is 32637 with a positive (southward) pixel row rather than 32737.
     assert seen_epsg_codes == {32611, 32612, 32613, 32614, 32615, 32637}
-    # The tile grid is aligned to northing 0, so the Nairobi tile starts exactly at the
-    # equator and extends south: y1 is what carries the sign, not y0.
     assert any(
         epsg == 32637 and bounds[3] > 0 for epsg, bounds in seen_bounds
     ), "the Nairobi feature should produce a tile extending south of the equator"
 
 
-def test_get_jobs_carries_the_pca_render_args(tmp_path: pathlib.Path) -> None:
-    """With an artifact, each predict job also renders its UTM pyramid."""
+def test_get_jobs_carries_the_model_settings(tmp_path: pathlib.Path) -> None:
+    """Each job names every setting that changes the embeddings."""
     jobs = get_jobs(
         inputs=EmbeddingInputs.S2_S1_LANDSAT_DISTILLED,
         timestamp=TIMESTAMP,
@@ -148,31 +130,37 @@ def test_get_jobs_carries_the_pca_render_args(tmp_path: pathlib.Path) -> None:
         checkpoint_path="/fake/checkpoint",
         wgs84_bounds=WGS84_BOUNDS,
         count=1,
-        pca_artifact_path="gs://bucket/basis",
-        pca_store_path="gs://bucket/pca.zarr",
-        pca_completed_path="gs://bucket/pca_completed/",
-        pca_max_level=3,
     )
     args = dict(zip(jobs[0][0::2], jobs[0][1::2]))
-    assert args["--pca_artifact_path"] == "gs://bucket/basis"
-    assert args["--pca_store_path"] == "gs://bucket/pca.zarr"
-    assert args["--pca_completed_path"] == "gs://bucket/pca_completed/"
-    assert args["--pca_max_level"] == "3"
+    assert args["--patch_size"] == "2"
+    assert args["--location_query_patch_size"] == "1"
+    assert args["--window_size"] == "480"
+    assert args["--overlap_size"] == "32"
+    assert args["--context_pixels"] == "48"
 
 
-def test_get_jobs_without_an_artifact_adds_no_pca_args(tmp_path: pathlib.Path) -> None:
-    """Embedding-only runs enqueue exactly what they did before."""
-    jobs = get_jobs(
-        inputs=EmbeddingInputs.S2_S1_LANDSAT_DISTILLED,
-        timestamp=TIMESTAMP,
-        store_path=str(tmp_path / "out"),
-        completed_path=str(tmp_path / "completed"),
-        time_index=0,
-        checkpoint_path="/fake/checkpoint",
-        wgs84_bounds=WGS84_BOUNDS,
-        count=1,
+def test_get_jobs_refuses_markers_from_another_job_size(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Marker names hold only the block corner, so job sizes cannot share a directory."""
+    import pytest
+
+    completed = tmp_path / "completed"
+    completed.mkdir()
+    (completed / "EPSG:32637_0_0.json").write_text(
+        json.dumps({"bounds": [0, 0, 32768, 32768]})
     )
-    assert not any(arg.startswith("--pca_") for arg in jobs[0])
+    with pytest.raises(ValueError, match="job_size"):
+        get_jobs(
+            inputs=EmbeddingInputs.S2_S1_LANDSAT_DISTILLED,
+            timestamp=TIMESTAMP,
+            store_path=str(tmp_path / "out"),
+            completed_path=str(completed),
+            time_index=0,
+            checkpoint_path="/fake/checkpoint",
+            wgs84_bounds=WGS84_BOUNDS,
+            job_size=8192,
+        )
 
 
 def test_blocks_fname_keeps_exactly_the_named_blocks(tmp_path: pathlib.Path) -> None:
@@ -208,12 +196,7 @@ def test_blocks_fname_rejects_a_block_the_run_does_not_have(
 def test_a_footprint_covering_the_zone_keeps_every_block(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A footprint wider than the zone must keep exactly the unrestricted blocks.
-
-    The footprint is clipped to the zone's 6 degree box and reprojected. Its edges used
-    to go in as single segments, so the zone's sides (80S to 84N) became straight
-    chords in UTM that cut a sliver off the zone's edges and dropped the blocks there.
-    """
+    """A footprint wider than the zone keeps exactly the unrestricted blocks."""
     from rslp.large_scale_embeddings.write_jobs import enumerate_blocks
 
     fname = tmp_path / "wider.geojson"
@@ -240,29 +223,30 @@ def test_a_footprint_covering_the_zone_keeps_every_block(
     assert restricted == unrestricted
 
 
-def test_get_jobs_adds_context_pixels_only_when_set(tmp_path: pathlib.Path) -> None:
-    """A margin reaches the worker as --context_pixels; none leaves the args unchanged.
+def test_enumeration_cache_skips_the_mask_on_the_second_call(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second enumeration with the same arguments reads the cache."""
+    # Imported by path: the package re-exports a write_jobs function of the same name.
+    write_jobs_module = importlib.import_module(
+        "rslp.large_scale_embeddings.write_jobs"
+    )
+    calls: list[int] = []
+    projection = Projection(CRS.from_epsg(32610), 10, -10)
 
-    Unchanged args matter: in-flight matching compares whole argument lists, so a run
-    without a margin must keep producing exactly the entries it always has.
-    """
+    def fake_zone(zone_number: int, *args: object) -> list:
+        calls.append(zone_number)
+        return [(projection, (0, 0, 8192, 8192))]
 
-    def jobs(**kwargs: object) -> list[list[str]]:
-        return get_jobs(
-            inputs=EmbeddingInputs.S2_S1_LANDSAT_DISTILLED,
-            timestamp=TIMESTAMP,
-            store_path=str(tmp_path / "out"),
-            completed_path=str(tmp_path / "completed"),
-            time_index=0,
-            checkpoint_path="/fake/checkpoint",
-            wgs84_bounds=WGS84_BOUNDS,
-            **kwargs,  # type: ignore[arg-type]
-        )
+    monkeypatch.setattr(write_jobs_module, "_enumerate_zone", fake_zone)
+    cache_dir = str(tmp_path / "cache")
 
-    plain = jobs()
-    padded = jobs(context_pixels=48)
-    assert plain and all("--context_pixels" not in job for job in plain)
-    for before, after in zip(plain, padded, strict=True):
-        args = dict(zip(after[0::2], after[1::2]))
-        assert args["--context_pixels"] == "48"
-        assert after[: len(before)] == before
+    first = write_jobs_module.enumerate_blocks(
+        epsg_code=32610, enumeration_cache_dir=cache_dir
+    )
+    second = write_jobs_module.enumerate_blocks(
+        epsg_code=32610, enumeration_cache_dir=cache_dir
+    )
+
+    assert calls == [10]
+    assert [(p.crs, b) for p, b in second] == [(p.crs, b) for p, b in first]

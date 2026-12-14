@@ -9,6 +9,7 @@ import torch
 import zarr
 
 from rslp.large_scale_embeddings import pca, render_pca
+from rslp.large_scale_embeddings import pca_store as ps
 from rslp.large_scale_embeddings import zarr_store as zs
 from rslp.large_scale_embeddings.model import quantize_embeddings
 from rslp.large_scale_embeddings.tiling import get_zone_grid
@@ -25,6 +26,7 @@ DIMS = 8
 ZONE = 10
 EPSG = 32610
 MAX_LEVEL = 2
+LICENSE_URL = "https://example.invalid/license"
 MODEL_URL = "https://huggingface.co/allenai/OlmoEarth-v1_2-Small"
 SOURCE_DATA = ["https://sentinel.esa.int/web/sentinel/missions/sentinel-2"]
 PROJECTION = {
@@ -57,6 +59,7 @@ def _build_run(tmp_path: Path, n_windows: int = 3, nodata_last: bool = False) ->
         zone_numbers=[ZONE],
         years=[2024],
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
@@ -65,11 +68,12 @@ def _build_run(tmp_path: Path, n_windows: int = 3, nodata_last: bool = False) ->
         shard_size=SHARD,
     )
     pca_store_path = str(tmp_path / "pca_v1.zarr")
-    zs.init_pca_store(
+    ps.init_pca_store(
         pca_store_path=pca_store_path,
         zone_numbers=[ZONE],
         years=[2024],
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
@@ -152,9 +156,9 @@ def test_render_writes_rgb_for_every_written_window(tmp_path: Path) -> None:
     for bx0, by0 in run["written"]:
         col0, row0 = bx0 - origin_x, by0 - origin_y
         got = np.asarray(
-            group[zs.PCA_ARRAY][0, :, row0 : row0 + SHARD, col0 : col0 + SHARD]
+            group[ps.PCA_ARRAY][0, :, row0 : row0 + SHARD, col0 : col0 + SHARD]
         )
-        assert got.shape == (zs.PCA_BANDS, SHARD, SHARD)
+        assert got.shape == (ps.PCA_BANDS, SHARD, SHARD)
         assert got.min() >= 1  # fully valid windows never emit the nodata sentinel
         assert len(np.unique(got)) > 50
 
@@ -190,13 +194,13 @@ def test_render_is_idempotent(tmp_path: Path) -> None:
     origin_x, origin_y = run["origin"]
     bx0, by0 = run["written"][0]
     col0, row0 = bx0 - origin_x, by0 - origin_y
-    group[zs.PCA_ARRAY][0, :, row0 : row0 + SHARD, col0 : col0 + SHARD] = 7
+    group[ps.PCA_ARRAY][0, :, row0 : row0 + SHARD, col0 : col0 + SHARD] = 7
 
     render_pca.render_pca_pipeline(**kwargs)
     assert marker_path.read_text() == first
     still = np.asarray(
         zarr.open_group(store=run["pca_store_path"], path=f"utm{ZONE}", mode="r")[
-            zs.PCA_ARRAY
+            ps.PCA_ARRAY
         ][0, :, row0 : row0 + SHARD, col0 : col0 + SHARD]
     )
     assert (still == 7).all()
@@ -273,7 +277,7 @@ def test_annotate_pca_store_records_provenance(tmp_path: Path) -> None:
     )
 
     group = zarr.open_group(store=run["pca_store_path"], path=f"utm{ZONE}", mode="r")
-    attrs = dict(group[zs.PCA_ARRAY].attrs)
+    attrs = dict(group[ps.PCA_ARRAY].attrs)
     assert attrs["geoemb:pca_components"] == pca.PCA_N_COMPONENTS
     assert attrs["geoemb:pca_artifact_path"] == run["artifact_path"]
     assert attrs["geoemb:pca_source_artifact"] == run["artifact_path"]
@@ -282,7 +286,7 @@ def test_annotate_pca_store_records_provenance(tmp_path: Path) -> None:
 
     # Every level carries the provenance, since any of them can be served.
     for level in range(MAX_LEVEL + 1):
-        name = zs.pca_level_array_name(level)
+        name = ps.pca_level_array_name(level)
         assert name in group, name
         assert (
             dict(group[name].attrs)["geoemb:pca_artifact_path"] == run["artifact_path"]
@@ -308,7 +312,7 @@ def test_render_writes_every_pyramid_level(tmp_path: Path) -> None:
 
     for level in range(MAX_LEVEL + 1):
         factor = 2**level
-        name = zs.pca_level_array_name(level)
+        name = ps.pca_level_array_name(level)
         size = SHARD // factor
         got = np.asarray(
             group[name][
@@ -318,7 +322,7 @@ def test_render_writes_every_pyramid_level(tmp_path: Path) -> None:
                 col0 // factor : col0 // factor + size,
             ]
         )
-        assert got.shape == (zs.PCA_BANDS, size, size), name
+        assert got.shape == (ps.PCA_BANDS, size, size), name
         # Fully-valid window, so no level may emit the reserved nodata value.
         assert got.min() >= 1, name
         # One shard per window footprint at every level keeps writes lock-free.
@@ -332,7 +336,7 @@ def test_render_writes_every_pyramid_level(tmp_path: Path) -> None:
     )
     assert marker["max_level"] == MAX_LEVEL
     assert marker["levels"] == [
-        zs.pca_level_array_name(k) for k in range(MAX_LEVEL + 1)
+        ps.pca_level_array_name(k) for k in range(MAX_LEVEL + 1)
     ]
     assert marker["pca_store_path"] == run["pca_store_path"]
 
@@ -340,11 +344,12 @@ def test_render_writes_every_pyramid_level(tmp_path: Path) -> None:
 def test_init_pca_store_rejects_indivisible_max_level(tmp_path: Path) -> None:
     """Every level must keep one shard per window, so the shard must divide down."""
     with pytest.raises(ValueError, match="divisible by 2\\*\\*max_level"):
-        zs.init_pca_store(
+        ps.init_pca_store(
             pca_store_path=str(tmp_path / "bad.zarr"),
             zone_numbers=[ZONE],
             years=[2024],
             model_url=MODEL_URL,
+            license_url=LICENSE_URL,
             source_data=SOURCE_DATA,
             resolution=RESOLUTION,
             tile_size=TILE_SIZE,
@@ -356,11 +361,12 @@ def test_init_pca_store_rejects_indivisible_max_level(tmp_path: Path) -> None:
 
 def test_init_pca_store_records_multiscales(tmp_path: Path) -> None:
     path = str(tmp_path / "pca_v1.zarr")
-    zs.init_pca_store(
+    ps.init_pca_store(
         pca_store_path=path,
         zone_numbers=[ZONE],
         years=[2024],
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
@@ -442,7 +448,7 @@ def test_annotation_survives_consolidated_metadata(tmp_path: Path) -> None:
 
     # The default read path is the one that matters.
     group = zarr.open_group(store=run["pca_store_path"], mode="r")[f"utm{ZONE}"]
-    for name in (zs.pca_level_array_name(k) for k in range(MAX_LEVEL + 1)):
+    for name in (ps.pca_level_array_name(k) for k in range(MAX_LEVEL + 1)):
         attrs = dict(group[name].attrs)
         assert attrs.get("geoemb:pca_components") == pca.PCA_N_COMPONENTS, name
         assert "do not use these bands as features" in attrs["geoemb:pca_note"], name
@@ -464,6 +470,7 @@ def test_render_maps_source_year_onto_the_pca_store_axis(tmp_path: Path) -> None
         zone_numbers=[ZONE],
         years=source_years,
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
@@ -472,11 +479,12 @@ def test_render_maps_source_year_onto_the_pca_store_axis(tmp_path: Path) -> None
         shard_size=SHARD,
     )
     pca_store_path = str(tmp_path / "pca_v1.zarr")
-    zs.init_pca_store(
+    ps.init_pca_store(
         pca_store_path=pca_store_path,
         zone_numbers=[ZONE],
         years=[2025],
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
@@ -525,7 +533,7 @@ def test_render_maps_source_year_onto_the_pca_store_axis(tmp_path: Path) -> None
     # Written at the pca store's own index for 2025, which is 0, not the source's 8.
     group = zarr.open_group(pca_store_path, path=zs.zone_group_name(ZONE), mode="r")
     rgb = np.asarray(
-        group[zs.pca_level_array_name(0)][
+        group[ps.pca_level_array_name(0)][
             0, :, by0 - origin_y : by0 - origin_y + SHARD, 0:SHARD
         ]
     )
@@ -536,11 +544,12 @@ def test_render_rejects_a_year_absent_from_the_pca_store(tmp_path: Path) -> None
     """Naming the missing year beats an opaque out-of-bounds error deep in zarr."""
     run = _build_run(tmp_path, n_windows=1)
     other_pca = str(tmp_path / "pca_other.zarr")
-    zs.init_pca_store(
+    ps.init_pca_store(
         pca_store_path=other_pca,
         zone_numbers=[ZONE],
         years=[1999],
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
@@ -563,11 +572,12 @@ def test_render_targets_writes_each_store_from_one_read(tmp_path: Path) -> None:
     """Two schemes rendered in one pass each land in their own store with their own marker."""
     run = _build_run(tmp_path)
     second_store = str(tmp_path / "pca_second.zarr")
-    zs.init_pca_store(
+    ps.init_pca_store(
         pca_store_path=second_store,
         zone_numbers=[ZONE],
         years=[2024],
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
@@ -611,7 +621,7 @@ def test_render_targets_writes_each_store_from_one_read(tmp_path: Path) -> None:
     col0, row0 = bx0 - origin_x, by0 - origin_y
     first, second = (
         np.asarray(
-            zarr.open_group(store=s, path=f"utm{ZONE}", mode="r")[zs.PCA_ARRAY][
+            zarr.open_group(store=s, path=f"utm{ZONE}", mode="r")[ps.PCA_ARRAY][
                 0, :, row0 : row0 + SHARD, col0 : col0 + SHARD
             ]
         )
@@ -646,11 +656,12 @@ def test_render_targets_skips_a_target_already_done(tmp_path: Path) -> None:
     before = marker.read_text()
 
     second_store = str(tmp_path / "pca_second.zarr")
-    zs.init_pca_store(
+    ps.init_pca_store(
         pca_store_path=second_store,
         zone_numbers=[ZONE],
         years=[2024],
         model_url=MODEL_URL,
+        license_url=LICENSE_URL,
         source_data=SOURCE_DATA,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,

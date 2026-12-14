@@ -3,10 +3,8 @@
 This module projects int8 embeddings through olmoearth_run's global PCA basis and
 writes the multiscale ``pca_rgb`` pyramid into a separate store.
 
-``predict`` normally renders each block itself as it writes the embeddings, using
-``render_window`` on the data already in memory, so the basis must exist before the
-run. This stage is the sweep for blocks predicted without it: it reads the embeddings
-back, needs no model or GPU, and runs on ordinary CPU workers.
+It reads the embeddings back after ``predict`` has written them, needs no model or GPU,
+and runs on ordinary CPU workers.
 
 The output is a sibling store rather than another array in the embeddings store, so the
 basis can be refit without touching the source and two renders can coexist during a
@@ -32,13 +30,15 @@ from upath import UPath
 
 import rslp.common.worker
 from rslp.large_scale_embeddings.pca import PcaArtifact, build_pyramid, project_to_rgb
-from rslp.large_scale_embeddings.zarr_store import (
+from rslp.large_scale_embeddings.pca_store import (
     DEFAULT_PCA_MAX_LEVEL,
+    pca_level_array_name,
+    write_pca_window_levels,
+)
+from rslp.large_scale_embeddings.zarr_store import (
     EMBEDDINGS_ARRAY,
     get_store_years,
-    pca_level_array_name,
     writable_store,
-    write_pca_window_levels,
     zone_group_name,
 )
 from rslp.log_utils import get_logger

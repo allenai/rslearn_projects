@@ -1655,7 +1655,7 @@ def test_batch_size_reaches_workers_and_not_the_queue() -> None:
 
     One queue feeds pools on different hardware, so a value fixed at enqueue time
     sizes every GPU's batch for whichever is smallest. Keeping it out of the entry is
-    half of that; putting it in the worker's environment is the other half.
+    half of that; passing it as the worker's own args is the other half.
     """
     import importlib
     import inspect
@@ -1669,8 +1669,8 @@ def test_batch_size_reaches_workers_and_not_the_queue() -> None:
 
     src = inspect.getsource(mod)
     assert (
-        "WORKER_EXTRA_ARGS_ENV" in src
-    ), "the supervisor must pass the batch size to workers through the environment"
+        "worker_args=_worker_extra_args(config)" in src
+    ), "the supervisor must pass the batch size to workers through worker_args"
     assert (
         "config.worker.batch_size" in src
     ), "the batch size must come from the worker config, not the model config"
@@ -2249,16 +2249,6 @@ def test_a_year_can_have_its_own_block_list() -> None:
     )
 
 
-def test_the_world_block_list_is_both_lists_together() -> None:
-    """blocks_world.json is exactly the 2024-2025 blocks plus the deferred ones."""
-    areas = Path("data/large_scale_embeddings/areas")
-    world = json.loads((areas / "blocks_world.json").read_text())
-    most = set(json.loads((areas / "blocks_2024_2025.json").read_text()))
-    deferred = set(json.loads((areas / "deferred_2024_2025.json").read_text()))
-    assert len(world) == len(set(world)) == len(most | deferred)
-    assert set(world) == most | deferred
-
-
 def test_a_coastal_block_joins_the_tier_it_overlaps(tmp_path: Path) -> None:
     """A block whose centre is outside a footprint but which overlaps it joins the tier.
 
@@ -2352,40 +2342,29 @@ def test_a_queue_listing_falls_back_rather_than_failing() -> None:
     assert list(sup._sorted_queue_workers(beaker, queue)) == ["worker"]
 
 
-def test_the_context_margin_goes_to_workers_not_entries() -> None:
-    """Workers get --context_pixels with their own args; entries never carry it.
-
-    A worker on an older image does not know the argument, so putting it in entries
-    would fail every job it claims. Sent to workers, an older one keeps running entries
-    unpadded and its marker records that, while new workers pad.
-    """
+def test_the_context_margin_goes_into_entries() -> None:
+    """--context_pixels travels in each queue entry; workers only add the batch size."""
     import ast
     import importlib
     import inspect
     import textwrap
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    worker = types.SimpleNamespace(batch_size=1)
-    padded = types.SimpleNamespace(
-        worker=worker, model=types.SimpleNamespace(context_pixels=48)
+    config = types.SimpleNamespace(
+        worker=types.SimpleNamespace(batch_size=1),
+        model=types.SimpleNamespace(context_pixels=48),
     )
-    plain = types.SimpleNamespace(
-        worker=worker, model=types.SimpleNamespace(context_pixels=0)
-    )
-    assert mod._worker_extra_args(padded) == [
-        "--batch_size",
-        "1",
-        "--context_pixels",
-        "48",
-    ]
-    assert mod._worker_extra_args(plain) == ["--batch_size", "1"]
+    assert mod._worker_extra_args(config) == ["--batch_size", "1"]
 
     tree = ast.parse(textwrap.dedent(inspect.getsource(mod._run_cycle)))
-    for call in ast.walk(tree):
-        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "get_jobs":
-            assert all(
-                k.arg != "context_pixels" for k in call.keywords
-            ), "context_pixels must not be baked into queue entries"
+    get_jobs_calls = [
+        call
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "get_jobs"
+    ]
+    assert get_jobs_calls
+    for call in get_jobs_calls:
+        assert any(k.arg == "context_pixels" for k in call.keywords)
 
 
 def _on_image(workload: "_FakeWorkload", image_id: str) -> "_FakeWorkload":

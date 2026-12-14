@@ -32,12 +32,13 @@ group (utm02 for zone 2), and ``col`` and ``row`` are the shard's chunk indices 
 joined as ``window_id`` "<zone>_<col>_<row>".
 
 Only blocks with a completion marker are exported, since a block being recomputed may
-have a provenance file newer than its embeddings. UTM bounds are in metres in the
+have a provenance file newer than its embeddings. UTM bounds are in meters in the
 zone's northern CRS (EPSG:326NN), whose northing continues below zero south of the
 equator. Bbox coverings are float32, rounded outward so they still contain the
 geometry.
 """
 
+import functools
 import json
 import os
 from collections.abc import Iterator
@@ -64,13 +65,11 @@ from rslp.large_scale_embeddings.predict_pipeline import (
     DATASET_CONFIG_FNAME,
     PATCH_SIZE,
     PROVENANCE_DIR_PREFIX,
+    RESOLUTION,
     EmbeddingInputs,
 )
-from rslp.large_scale_embeddings.render_web_pca import (
-    UTM_NORTH_EPSG_BASE,
-    UTM_ORIGIN_X,
-    UTM_ORIGIN_Y,
-)
+from rslp.large_scale_embeddings.tiling import NORTH_EPSG_BASE, get_zone_grid
+from rslp.large_scale_embeddings.write_jobs import TILE_SIZE
 from rslp.log_utils import get_logger
 
 logger = get_logger(__name__)
@@ -99,7 +98,7 @@ DATASETS_API_TOKEN_ENV_VAR = "DATASETS_API_TOKEN"  # nosec
 DEFAULT_DATASETS_API_URL = "https://datasets.olmoearth.allenai.org"
 LOOKUP_BATCH = 500
 # Public STAC item URLs by data provider. Planetary Computer's collection IDs match
-# the service's; USGS-on-GCS Landsat Level-1 is catalogued by USGS as landsat-c2l1.
+# the service's; USGS-on-GCS Landsat Level-1 is cataloged by USGS as landsat-c2l1.
 PLANETARY_COMPUTER_ITEM_URL = (
     "https://planetarycomputer.microsoft.com/api/stac/v1/collections/"
     "{collection}/items/{vendor_id}"
@@ -175,10 +174,10 @@ WINDOWS_SCHEMA = _schema(
             "The name of the processing block that wrote this window, which links it "
             "to the run's internal records.",
         ),
-        ("utm_xmin", pa.int32(), "The window's western edge in metres of easting."),
-        ("utm_ymin", pa.int32(), "The window's southern edge in metres of northing."),
-        ("utm_xmax", pa.int32(), "The window's eastern edge in metres of easting."),
-        ("utm_ymax", pa.int32(), "The window's northern edge in metres of northing."),
+        ("utm_xmin", pa.int32(), "The window's western edge in meters of easting."),
+        ("utm_ymin", pa.int32(), "The window's southern edge in meters of northing."),
+        ("utm_xmax", pa.int32(), "The window's eastern edge in meters of easting."),
+        ("utm_ymax", pa.int32(), "The window's northern edge in meters of northing."),
         (
             "context_pixels",
             pa.int16(),
@@ -359,7 +358,7 @@ def _split_antimeridian(shp: shapely.Geometry) -> shapely.Geometry:
 
 
 def _hilbert_order(table: pa.Table) -> np.ndarray:
-    """Row order along a Hilbert curve through the bbox centres.
+    """Row order along a Hilbert curve through the bbox centers.
 
     Rows near each other on the map then share row groups.
     """
@@ -383,20 +382,31 @@ def _hilbert_order(table: pa.Table) -> np.ndarray:
     return np.argsort(d, kind="stable")
 
 
+@functools.cache
+def store_grid_origin() -> tuple[float, float]:
+    """The UTM (x, y) in meters of the top-left corner of every zone's array.
+
+    get_zone_grid snaps the same wedge in each zone's own CRS, so all zones share it.
+    """
+    projection, (x, y), _ = get_zone_grid(1, RESOLUTION, TILE_SIZE)
+    return x * projection.x_resolution, y * projection.y_resolution
+
+
 def _window_key(projection: Projection, col: int, row: int) -> tuple[int, int, int]:
     """The zone and zarr shard indices of the window at (col, row) in 2048 px units.
 
     Raises:
         ValueError: if the projection is not a northern UTM zone on the store's grid.
     """
-    zone = (CRS.from_user_input(projection.crs).to_epsg() or 0) - UTM_NORTH_EPSG_BASE
+    zone = (CRS.from_user_input(projection.crs).to_epsg() or 0) - NORTH_EPSG_BASE
     if not 1 <= zone <= 60:
         raise ValueError(f"{projection.crs} is not a northern UTM zone")
     x_span = PATCH_SIZE * projection.x_resolution
     y_span = PATCH_SIZE * -projection.y_resolution
+    origin_x, origin_y = store_grid_origin()
     # Pixel rows grow southward, so a window's northern edge is -row * y_span.
-    shard_col, x_off = divmod(col * x_span - UTM_ORIGIN_X, x_span)
-    shard_row, y_off = divmod(UTM_ORIGIN_Y + row * y_span, y_span)
+    shard_col, x_off = divmod(col * x_span - origin_x, x_span)
+    shard_row, y_off = divmod(origin_y + row * y_span, y_span)
     if x_off or y_off:
         raise ValueError(f"window {col}_{row} is off the zarr shard grid")
     return zone, int(shard_col), int(shard_row)

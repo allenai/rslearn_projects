@@ -70,11 +70,7 @@ def _non_finite_features() -> torch.Tensor:
 
 
 def test_head_rejects_non_finite_pixels() -> None:
-    """A non-finite coordinate fails the block so the entry is retried.
-
-    Masking it would leave holes in pixels a re-run recovers, and would leave no
-    record that the fault happened at all.
-    """
+    """A non-finite coordinate fails the block so the entry is retried."""
     head = QuantizedEmbeddingHead(l2_normalize=False)
     with pytest.raises(NonFiniteEmbeddingError, match="2 of 3 pixels"):
         head(FeatureMaps([_non_finite_features()]), context=None)

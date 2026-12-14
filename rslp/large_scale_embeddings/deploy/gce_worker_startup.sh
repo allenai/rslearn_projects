@@ -42,7 +42,8 @@ SEC_BEAKER="$(attr embed-secret-beaker-token patrickj-beaker-token)"
 SEC_GCP_CREDS="$(attr embed-secret-gcp-credentials olmoearth-embeddings-gcp-credentials)"
 SHM_SIZE="$(attr embed-shm-size 16g)"
 # Appended to every entry this worker runs, overriding what the supervisor baked
-# in. A GPU-memory knob like --batch_size follows the hardware, not the job.
+# in, as a JSON list (e.g. ["--batch_size", "1"]). A GPU-memory knob like
+# --batch_size follows the hardware, not the job.
 EXTRA_ARGS="$(attr embed-worker-extra-args "")"
 # Extra environment for the worker container, one KEY=VALUE per line or separated by
 # spaces, for settings that are not worker args (e.g. PYTORCH_CUDA_ALLOC_CONF).
@@ -121,7 +122,6 @@ AWS_ACCESS_KEY_ID=$(sec "$SEC_AWS_KEY")
 AWS_SECRET_ACCESS_KEY=$(sec "$SEC_AWS_SECRET")
 BEAKER_TOKEN=$(sec "$SEC_BEAKER")
 RSLP_WORKER_NAME=gce_$(hostname)
-RSLP_WORKER_EXTRA_ARGS=${EXTRA_ARGS}
 GOOGLE_APPLICATION_CREDENTIALS=/etc/credentials/gcp_credentials.json
 ENV
 if [ -n "$EXTRA_ENV" ]; then
@@ -146,7 +146,8 @@ docker run -d --name embedworker \
   -v "${GCP_CREDS_FILE}:/etc/credentials/gcp_credentials.json:ro" \
   "$IMAGE" \
   python -m rslp.main common worker --queue_name "$QUEUE" \
-  --idle_timeout "$IDLE_TIMEOUT"
+  --idle_timeout "$IDLE_TIMEOUT" \
+  ${EXTRA_ARGS:+--worker_args "$EXTRA_ARGS"}
 
 echo "=== started ==="
 docker ps --format '{{.Names}} {{.Status}}'

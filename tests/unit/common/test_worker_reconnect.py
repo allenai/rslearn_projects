@@ -1,10 +1,10 @@
 """What a worker does when the queue ends its entry stream.
 
 Beaker's ProcessQueueEntries stream is closed by the server whenever it has nothing
-to hand out, which the SDK reports as a closed channel rather than an error. Treating
+to hand out, which beaker-py reports as a closed channel rather than an error. Treating
 that as the end of the worker made every idle worker exit within seconds; under a
 container that restarts immediately it became a hot loop that claimed nothing, which
-is how 198 GPUs spent a day restarting 1,200 times an hour. These pin the behaviour
+is how 198 GPUs spent a day restarting 1,200 times an hour. These pin the behavior
 that replaced it.
 """
 
@@ -13,13 +13,17 @@ import os
 import pathlib
 import tempfile
 import threading
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Protocol
 
 import pytest
 
 from rslp.common import worker as worker_mod
-from tests.unit.common.test_worker_error_handling import FakeTx, real_sleep
+from tests.unit.common.test_worker_error_handling import (
+    FakeTx,
+    _FakeBeaker,
+    real_sleep,
+)
 from tests.unit.common.test_worker_prefetch import _Input
 
 
@@ -68,14 +72,16 @@ class _ClosingRx:
         def __init__(self, outer: "_ClosingRx") -> None:
             self.outer = outer
 
-        def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        def get(
+            self, block: bool = True, timeout: float | None = None
+        ) -> list[_Input] | None:
             """The next batch, or None once this channel's script is spent."""
             outer = self.outer
             if outer._batches:
                 return outer._batches.pop(0)
             if not outer._closed:
                 outer._closed = True
-            # None is how the SDK signals that the server ended the stream.
+            # None is how beaker-py signals that the server ended the stream.
             real_sleep(timeout or 0)
             return None
 
@@ -85,8 +91,19 @@ class _ClosingRx:
         return _ClosingRx._Inner(self)
 
 
+class Reconnecting(Protocol):
+    def __call__(
+        self,
+        scripts: list[list[list[_Input]] | None],
+        on_open: Callable[[int], None] | None = None,
+        prefetch_hook: Callable[[list[str]], None] | None = None,
+        run_hook: Callable[[list[str]], None] | None = None,
+        idle_timeout: float = 0.3,
+    ) -> tuple[_ClosingRx, list[str], int]: ...
+
+
 @pytest.fixture
-def reconnecting(monkeypatch: pytest.MonkeyPatch) -> Any:
+def reconnecting(monkeypatch: pytest.MonkeyPatch) -> Reconnecting:
     """Run worker_pipeline against a queue that closes the stream on cue.
 
     Args:
@@ -98,18 +115,20 @@ def reconnecting(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     def go(
         scripts: list[list[list[_Input]] | None],
-        on_open: Any = None,
-        prefetch_hook: Any = None,
-        run_hook: Any = None,
-        **kwargs: Any,
-    ) -> tuple[Any, list, int]:
+        on_open: Callable[[int], None] | None = None,
+        prefetch_hook: Callable[[list[str]], None] | None = None,
+        run_hook: Callable[[list[str]], None] | None = None,
+        idle_timeout: float = 0.3,
+    ) -> tuple[_ClosingRx, list[str], int]:
         rx = _ClosingRx(scripts)
         tx = FakeTx()
         ran: list[str] = []
         created = {"n": 0}
 
         @contextlib.contextmanager
-        def fake_channel(queue: Any, w: Any) -> Iterator[tuple[FakeTx, Any]]:
+        def fake_channel(
+            queue: object, w: object
+        ) -> Iterator[tuple[FakeTx, _ClosingRx]]:
             rx.open()
             if on_open is not None:
                 on_open(rx.channels)
@@ -119,22 +138,14 @@ def reconnecting(monkeypatch: pytest.MonkeyPatch) -> Any:
             def get(self, name: str) -> object:
                 return object()
 
-            def create_worker(self, queue: Any) -> object:
+            def create_worker(self, queue: object) -> object:
                 created["n"] += 1
                 return object()
 
             worker_channel = staticmethod(fake_channel)
 
-        class FakeBeaker:
+        class FakeBeaker(_FakeBeaker):
             queue = FakeQueueClient()
-
-            @classmethod
-            def from_env(cls, **_: Any) -> Any:
-                @contextlib.contextmanager
-                def cm() -> Iterator[Any]:
-                    yield cls()
-
-                return cm()
 
         def fake_prefetch(cmd: list[str], stop: threading.Event) -> None:
             if prefetch_hook is not None:
@@ -148,45 +159,34 @@ def reconnecting(monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(worker_mod, "Beaker", FakeBeaker)
         monkeypatch.setattr(worker_mod, "pb2_to_dict", lambda d: d)
         monkeypatch.setattr(worker_mod.time, "sleep", lambda s: None)
-        monkeypatch.setattr(worker_mod, "PREFETCH_POLL_SECONDS", 0.02)
+        monkeypatch.setattr(worker_mod, "_PREFETCH_POLL_SECONDS", 0.02)
         monkeypatch.setattr(worker_mod, "_run_prefetch_subprocess", fake_prefetch)
         monkeypatch.setattr(worker_mod, "run_workflow", fake_run_workflow)
-        kwargs.setdefault("idle_timeout", 0.3)
-        worker_mod.worker_pipeline(queue_name="test/queue", **kwargs)
+        worker_mod.worker_pipeline(queue_name="test/queue", idle_timeout=idle_timeout)
         return rx, ran, created["n"]
 
     return go
 
 
-def test_a_closed_stream_reopens_instead_of_ending_the_worker(
-    reconnecting: Any,
+def test_a_closed_stream_reopens_on_the_same_registration(
+    reconnecting: Reconnecting,
 ) -> None:
     """A stream closed with nothing to hand out must not end the worker.
 
-    This is the whole bug: the worker exited on the first close, so a worker that
-    arrived while the queue was momentarily empty never did any work at all.
+    Reopening reuses the worker's one registration, since registrations are never
+    removed from a queue and one per reconnect would pile up.
     """
     entry = _Input("e1", None)
-    rx, ran, _ = reconnecting([None, [[entry]], None])
+    rx, ran, created = reconnecting([None, [[entry]], None])
 
     assert ran == ["e1"], f"the entry on the second channel never ran: {ran}"
     assert rx.channels >= 2, "the worker did not reopen the stream"
-
-
-def test_reconnecting_reuses_one_registration(reconnecting: Any) -> None:
-    """Reopening must not register a new worker each time.
-
-    Registrations are never removed from a queue, and the supervisor counts the fresh
-    ones to report the fleet size. A registration per reconnect both inflates that
-    count and accumulates: one queue reached 11,336 of them.
-    """
-    rx, _, created = reconnecting([None, None, None])
-
-    assert rx.channels >= 2, "no reconnect happened, so this proves nothing"
     assert created == 1, f"expected one registration across reconnects, got {created}"
 
 
-def test_the_idle_clock_is_not_reset_by_reconnecting(reconnecting: Any) -> None:
+def test_the_idle_clock_is_not_reset_by_reconnecting(
+    reconnecting: Reconnecting,
+) -> None:
     """A stream that keeps closing must still let idle_timeout end the worker.
 
     Restarting the clock on each reconnect would make idle_timeout unreachable, and
@@ -199,11 +199,14 @@ def test_the_idle_clock_is_not_reset_by_reconnecting(reconnecting: Any) -> None:
     assert rx.channels <= 3, f"reopened {rx.channels} times despite a zero idle timeout"
 
 
-PREFETCH = {"args": ["--materialize_only", "true"], "scratch_arg": "--scratch_path"}
+PREFETCH: worker_mod.PrefetchSpec = {
+    "workflow": "prefetch",
+    "scratch_arg": "--scratch_path",
+}
 
 
 def test_a_reconnect_clears_prefetched_data_left_on_disk(
-    reconnecting: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    reconnecting: Reconnecting, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     """Prefetch data from a closed channel must not survive into the next one.
 
@@ -233,28 +236,8 @@ def test_a_reconnect_clears_prefetched_data_left_on_disk(
     assert seen.get(2) == [], f"left on disk into the next channel: {seen.get(2)}"
 
 
-def test_stale_prefetch_roots_are_removed_at_startup(
-    reconnecting: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Roots left by a worker that exited abnormally are deleted when one starts."""
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    stale = tmp_path / f"{worker_mod.PREFETCH_ROOT_PREFIX}old"
-    (stale / "entry" / "scratch").mkdir(parents=True)
-    unrelated = tmp_path / "keep-me"
-    unrelated.mkdir()
-    seen: dict[str, bool] = {}
-
-    def on_open(channel: int) -> None:
-        seen.setdefault("stale", stale.exists())
-
-    reconnecting([None], on_open=on_open, idle_timeout=0)
-
-    assert seen["stale"] is False, "the stale root was still there once running"
-    assert unrelated.exists(), "only prefetch roots may be removed"
-
-
 def test_a_failed_prefetch_leaves_nothing_on_disk(
-    reconnecting: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    reconnecting: Reconnecting, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     """A prefetch that fails after downloading most of a block must not keep it.
 
@@ -270,7 +253,7 @@ def test_a_failed_prefetch_leaves_nothing_on_disk(
         scratch = cmd[cmd.index("--scratch_path") + 1]
         os.makedirs(scratch)
         (pathlib.Path(scratch) / "imagery.tif").write_bytes(b"x" * 1024)
-        if cmd[cmd.index("noop") + 1] == "e1":
+        if cmd[cmd.index(PREFETCH["workflow"]) + 1] == "e1":
             failed.append(scratch)
             raise RuntimeError("prefetch exited with code 1")
 

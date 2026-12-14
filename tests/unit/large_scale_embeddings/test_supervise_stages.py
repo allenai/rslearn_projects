@@ -104,7 +104,7 @@ def test_predict_stage_needs_no_pca_arguments() -> None:
     sup.supervise(**_base_kwargs())
 
 
-def test_predict_stage_refuses_a_basis_from_another_model(tmp_path: Any) -> None:
+def test_render_stage_refuses_a_basis_from_another_model(tmp_path: Any) -> None:
     """A basis of the wrong width belongs to a different foundation model."""
     import numpy as np
 
@@ -130,13 +130,14 @@ def test_predict_stage_refuses_a_basis_from_another_model(tmp_path: Any) -> None
                     artifact_path=basis,
                     store_path="gs://bucket/pca_v1.zarr",
                     completed_path="gs://bucket/pca_completed/",
-                )
+                ),
+                stage=sup.STAGE_RENDER_UTM_PCA,
             )
         )
 
 
-def test_predict_stage_refuses_a_missing_basis(tmp_path: Any) -> None:
-    """Predict renders with the artifact, so every worker would fail without it."""
+def test_render_stage_refuses_a_missing_basis(tmp_path: Any) -> None:
+    """The render projects with the artifact, so every worker would fail without it."""
     with pytest.raises(ValueError, match="fit-embedding-pca"):
         sup.supervise(
             **_base_kwargs(
@@ -144,7 +145,8 @@ def test_predict_stage_refuses_a_missing_basis(tmp_path: Any) -> None:
                     artifact_path=str(tmp_path / "missing"),
                     store_path="gs://bucket/pca_v1.zarr",
                     completed_path="gs://bucket/pca_completed/",
-                )
+                ),
+                stage=sup.STAGE_RENDER_UTM_PCA,
             )
         )
 
@@ -339,7 +341,7 @@ def test_render_stage_reads_at_pixels_per_embedding(
     calls = _stub_render_jobs(monkeypatch, 1)
     _install_cycle_fakes(monkeypatch)
     model = sup.ModelConfig(
-        checkpoint_path="/weka/ckpt", patch_size=2, latent_patch_size=1
+        checkpoint_path="/weka/ckpt", patch_size=2, location_query_patch_size=1
     )
     sup._run_cycle(_render_cycle_config(model=model), _Result())
     assert calls["patch_size"] == 1

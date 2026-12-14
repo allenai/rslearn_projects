@@ -23,7 +23,7 @@ import numpy as np
 from upath import UPath
 
 from rslp.large_scale_embeddings.model import NODATA_VALUE
-from rslp.large_scale_embeddings.zarr_store import PCA_NODATA_VALUE
+from rslp.large_scale_embeddings.pca_store import PCA_NODATA_VALUE
 from rslp.log_utils import get_logger
 
 logger = get_logger(__name__)

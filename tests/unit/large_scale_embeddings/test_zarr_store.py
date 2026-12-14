@@ -13,6 +13,7 @@ RESOLUTION = 10
 TILE_SIZE = 32768
 MODEL_URL = "https://huggingface.co/allenai/OlmoEarth-v1_2-Small"
 SOURCE_DATA = ["https://sentinel.esa.int/web/sentinel/missions/sentinel-2"]
+LICENSE_URL = "https://example.invalid/LICENSE.txt"
 
 # Required root attributes per the geoemb convention schema.
 REQUIRED_GEOEMB_FIELDS = [
@@ -32,6 +33,7 @@ def _init_small_store(store_path: str, dimensions: int = 4) -> None:
         years=[2024, 2025],
         model_url=MODEL_URL,
         source_data=SOURCE_DATA,
+        license_url=LICENSE_URL,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
         dimensions=dimensions,
@@ -178,6 +180,7 @@ def test_write_window_region_patch_size(tmp_path: Path) -> None:
         years=[2024],
         model_url=MODEL_URL,
         source_data=SOURCE_DATA,
+        license_url=LICENSE_URL,
         resolution=out_resolution,
         tile_size=out_tile_size,
         dimensions=4,
@@ -214,13 +217,7 @@ def test_write_window_region_patch_size(tmp_path: Path) -> None:
 
 
 def test_init_store_band_chunking(tmp_path: Path) -> None:
-    """The band axis is chunked, so a Matryoshka prefix read is proportionally cheap.
-
-    With the whole width in one chunk, reading the first N dimensions still fetches all
-    of them and discards the rest. This asserts the inner chunk is narrower than the
-    band axis while the shard still spans it, which is what keeps one window in one
-    object for concurrent writers.
-    """
+    """The band axis is chunked for prefix reads while the shard spans all of it."""
     store_path = str(tmp_path / "store.zarr")
     zs.init_store(
         store_path=store_path,
@@ -228,6 +225,7 @@ def test_init_store_band_chunking(tmp_path: Path) -> None:
         years=[2024],
         model_url=MODEL_URL,
         source_data=SOURCE_DATA,
+        license_url=LICENSE_URL,
         resolution=RESOLUTION,
         tile_size=TILE_SIZE,
         dimensions=128,
@@ -240,7 +238,6 @@ def test_init_store_band_chunking(tmp_path: Path) -> None:
     ]
     assert array.chunks == (1, 32, 256, 256)
     assert array.shards == (1, 128, 512, 512)
-    # Four band groups per shard, so the trained prefixes 32/64/96/128 land exactly.
     assert array.shards[1] // array.chunks[1] == 4
 
 
@@ -253,6 +250,7 @@ def test_init_store_rejects_band_chunk_that_does_not_divide(tmp_path: Path) -> N
             years=[2024],
             model_url=MODEL_URL,
             source_data=SOURCE_DATA,
+            license_url=LICENSE_URL,
             resolution=RESOLUTION,
             tile_size=TILE_SIZE,
             dimensions=100,
@@ -262,20 +260,8 @@ def test_init_store_rejects_band_chunk_that_does_not_divide(tmp_path: Path) -> N
         )
 
 
-def test_recorded_metadata_names_the_current_release() -> None:
-    """The store's geoemb metadata must describe the encoder that actually ran.
-
-    `model_url`, `source_data` and `build_version` used to be retyped on every
-    init_store invocation, so they drifted: the France store records
-    ``OlmoEarth-v1_2-Small`` and ``build_version 0.0.1`` when it was built from the v1.3
-    release candidate with Sentinel-1 and Landsat. Nothing reads those fields during a
-    run, so nothing caught it. Defaults are what stop it recurring.
-    """
-    from rslp.large_scale_embeddings import zarr_store as zs
-
-    assert zs.DEFAULT_MODEL_URL == "https://huggingface.co/allenai/OlmoEarth-v1_3-Base"
-    # The narrowest listed width is the one the band chunk is sized for, so a reader
-    # truncating to it pays one chunk rather than two.
+def test_band_chunk_matches_the_narrowest_matryoshka_width() -> None:
+    """A prefix read at the narrowest trained width fetches exactly one chunk."""
     assert min(zs.DEFAULT_MATRYOSHKA_DIMS) == zs.DEFAULT_BAND_CHUNK
 
 
@@ -292,44 +278,23 @@ def test_source_data_follows_the_input_variant() -> None:
         assert any("landsat" in url for url in urls) == ("landsat" in tokens), inputs
 
 
-def test_build_version_describes_the_code_not_the_model() -> None:
-    """`geoemb:build_version` is the software's version, not the encoder's.
-
-    The convention defines it as "version of the software that built this store", and
-    the encoder is already named by `geoemb:model`, so putting a model release here is
-    both wrong and redundant. It briefly said "1.3.0", which is the encoder.
-
-    What it should carry is enough to identify the code: a throughput regression was
-    left unattributable because the image's rslearn and olmoearth_pretrain versions
-    appeared nowhere in the archive.
-    """
-    from rslp.large_scale_embeddings import zarr_store as zs
-
-    value = zs.build_version()
+def test_build_version_names_this_repo_and_its_dependencies() -> None:
+    """geoemb:build_version identifies the code, not the model."""
+    value = zs.get_build_version()
     assert "rslearn_projects" in value
     for name, _local, _image in zs.BUILD_COMPONENTS:
         assert name in value, f"{name} is not identified in build_version"
-    assert zs.DEFAULT_MODEL_URL not in value, "the model belongs in geoemb:model"
-    assert value != "1.3.0"
 
 
 def test_build_version_never_raises() -> None:
-    """It is metadata: an unavailable git or missing package must not fail a run."""
-    from rslp.large_scale_embeddings import zarr_store as zs
-
+    """A missing git or package degrades to a placeholder."""
     assert zs._git_commit("/nonexistent/path") is None
     assert zs._installed_version("no-such-distribution-xyz") is None
-    # A component we cannot identify degrades to a placeholder rather than blowing up.
-    assert isinstance(zs.build_version(), str)
+    assert isinstance(zs.get_build_version(), str)
 
 
 def test_license_convention_is_declared_and_satisfied(tmp_path: Path) -> None:
-    """Declaring the license convention obliges every node to carry the attribute.
-
-    Its schema requires `license` alongside `zarr_conventions`, so a node that lists
-    the convention without the attribute is invalid. The two are added in separate
-    places, which is exactly how they drift apart.
-    """
+    """Every node that declares the license convention carries the attribute."""
     store_path = str(tmp_path / "embeddings.zarr")
     zs.init_store(
         store_path=store_path,
@@ -354,71 +319,58 @@ def test_license_convention_is_declared_and_satisfied(tmp_path: Path) -> None:
 
 
 def test_license_convention_registration_matches_the_published_schema() -> None:
-    """The registration's constants are fixed by the convention, not ours to invent."""
+    """The registration matches the published convention."""
     assert zs.LICENSE_CONVENTION["uuid"] == "b77365e5-2b0c-4141-b917-c03b7c68e935"
     assert zs.LICENSE_CONVENTION["name"] == "license"
     assert zs.LICENSE_CONVENTION["schema_url"].endswith("/v1/schema.json")
-    # Exactly one of spdx/url/text/file/path, per the spec.
     assert len(zs.build_license_attrs("https://example.invalid/L.txt")["license"]) == 1
 
 
 def test_cache_headers_split_chunks_from_metadata() -> None:
-    """Chunks, time ramps included, are written once and cached for a year; zarr.json is not."""
+    """Chunks are cached for a year as immutable; zarr.json is not."""
     from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
     from fsspec.implementations.memory import MemoryFileSystem
 
     store = zs.CacheControlStore(AsyncFileSystemWrapper(MemoryFileSystem()), path="s")
     year = "public, max-age=31536000, immutable"
-    assert store._header_for("utm10/pca_rgb/c/0/0/1/2") == year
-    assert store._header_for("pca_rgb_z14/c/0/0/9/9") == year
-    assert store._header_for("time/c/0") == year
+    assert store._header_for("utm10/embeddings/c/0/0/1/2") == year
+    assert store._header_for("utm10/time/c/0") == year
     assert store._header_for("zarr.json") == "public, max-age=600"
-    assert store._header_for("utm10/pca_rgb/zarr.json") == "public, max-age=600"
+    assert store._header_for("utm10/embeddings/zarr.json") == "public, max-age=600"
 
 
-def test_pca_write_survives_a_stale_zone_consolidation(tmp_path: Path) -> None:
-    """Consolidation is per group, so a nested copy can outlive the arrays it describes.
-
-    Re-consolidating the root leaves a zone group's own snapshot untouched. A writer
-    that trusted it would address the time axis the store had at creation, not the one
-    it has now, and fail on a year the store does hold.
-    """
-    import json
-
-    pca_store_path = str(tmp_path / "pca.zarr")
-    zone, shard, chunk = 10, 512, 256
-    zs.init_pca_store(
-        pca_store_path=pca_store_path,
-        zone_numbers=[zone],
-        years=[2024, 2025],
-        model_url=MODEL_URL,
-        source_data=SOURCE_DATA,
-        resolution=RESOLUTION,
-        tile_size=2048,
-        chunk_size=chunk,
-        shard_size=shard,
-        max_level=0,
+def test_cache_control_is_only_used_on_gcs() -> None:
+    """Other filesystems get a plain store, since they reject the GCS metadata."""
+    assert isinstance(
+        zs.writable_store("gs://bucket/emb.zarr", {"token": "anon"}),
+        zs.CacheControlStore,
     )
+    memory_store = zs.writable_store("memory://emb.zarr")
+    assert not isinstance(memory_store, zs.CacheControlStore)
+    assert zs.writable_store("/local/emb.zarr") == "/local/emb.zarr"
 
-    # Give the zone group its own snapshot, as a store consolidated per group has, then
-    # stale it to the single year it would have held before the time axis grew.
-    zarr.consolidate_metadata(pca_store_path, path=zs.zone_group_name(zone))
-    zone_json = tmp_path / "pca.zarr" / zs.zone_group_name(zone) / "zarr.json"
-    meta = json.loads(zone_json.read_text())
-    entry = meta["consolidated_metadata"]["metadata"][zs.pca_level_array_name(0)]
-    entry["shape"] = [1, *entry["shape"][1:]]
-    zone_json.write_text(json.dumps(meta))
 
-    _, (origin_x, origin_y), _ = get_zone_grid(zone, RESOLUTION, 2048)
-    rgb = np.full((zs.PCA_BANDS, shard, shard), 7, dtype=np.uint8)
-    zs.write_pca_window_levels(
-        pca_store_path=pca_store_path,
-        zone_number=zone,
-        window_bounds=(origin_x, origin_y, origin_x + shard, origin_y + shard),
-        time_index=1,
-        levels={0: rgb},
-    )
+def test_write_window_region_rejects_a_partial_shard(tmp_path: Path) -> None:
+    """A window smaller than, or misaligned with, its shard is refused."""
+    store = str(tmp_path / "emb.zarr")
+    _init_small_store(store, dimensions=4)
+    _, (origin_x, origin_y), _ = get_zone_grid(10, RESOLUTION, TILE_SIZE)
 
-    written = zarr.open_group(pca_store_path, mode="r")[zs.zone_group_name(zone)]
-    stored = written[zs.pca_level_array_name(0)][1, :, :shard, :shard]
-    assert np.array_equal(np.asarray(stored), rgb)
+    small = np.zeros((4, 256, 256), dtype=np.int8)
+    with pytest.raises(ValueError, match="exactly one"):
+        zs.write_window_region(
+            store,
+            10,
+            (origin_x, origin_y, origin_x + 256, origin_y + 256),
+            time_index=0,
+            embeddings=small,
+        )
+    full = np.zeros((4, 512, 512), dtype=np.int8)
+    with pytest.raises(ValueError, match="exactly one"):
+        zs.write_window_region(
+            store,
+            10,
+            (origin_x + 256, origin_y, origin_x + 768, origin_y + 512),
+            time_index=0,
+            embeddings=full,
+        )

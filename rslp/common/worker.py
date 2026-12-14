@@ -1,9 +1,7 @@
 """Worker to process jobs in a list of jobs."""
 
-import glob
 import json
 import os
-import shlex
 import shutil
 import signal
 import subprocess  # nosec
@@ -18,15 +16,20 @@ from datetime import timedelta
 from queue import Empty as QueueEmpty
 from queue import Full as QueueFull
 from queue import Queue
-from typing import Any
+from types import FrameType
+from typing import TypedDict, cast
 
 import tqdm
 from beaker import (
     Beaker,
     BeakerConstraints,
+    BeakerEntryReceiver,
+    BeakerEntrySender,
     BeakerEnvVar,
     BeakerExperimentSpec,
     BeakerJobPriority,
+    BeakerQueue,
+    BeakerQueueWorker,
     BeakerTaskResources,
 )
 from beaker.utils import pb2_to_dict
@@ -36,6 +39,7 @@ from rslp.log_utils import get_logger
 from rslp.main import run_workflow
 from rslp.utils.beaker import (
     DEFAULT_BUDGET,
+    DEFAULT_MIN_RUNTIME,
     DEFAULT_WORKSPACE,
     WekaMount,
     create_gcp_credentials_mount,
@@ -48,66 +52,36 @@ logger = get_logger(__name__)
 # about a pending claim that hasn't completed yet.
 MAX_JOB_HOURS = 4
 
+# How often the prefetch thread and the main loop recheck their state.
+_PREFETCH_POLL_SECONDS = 1
+
+# How long to wait for the prefetch thread to stop on exit.
+_PREFETCH_JOIN_SECONDS = 60
+
 # How much of a failure's text to keep in an entry's rejection reason.
-REJECTION_CHARS = 500
+_REJECTION_CHARS = 500
 
 # How long to allow the queue channel to shut down before forcing the process out.
-#
-# The Beaker SDK's worker_channel closes by joining its streaming thread with no
-# timeout. That thread can get stuck in the bidirectional stream it manages (a state
-# its own source notes: "we stop sending or receiving new streaming messages"), and
-# then the join never returns. The worker has finished its job and written its marker
-# by that point, so it looks alive to Beaker, holds its GPU, and never claims again:
-# 50 of 192 workers ended up that way over 37 hours of a global run. Exiting hard is
-# safe here because everything durable is already written.
-SHUTDOWN_GRACE_SECONDS = 120
+# beaker-py closes the channel by joining its streaming thread with no timeout, and that
+# thread can get stuck, leaving a worker that holds its GPU but never claims again.
+_SHUTDOWN_GRACE_SECONDS = 120
 
-# Minimum runtime to request for a worker, which is what makes its job *allocated*
-# rather than unallocated. The scheduler treats anything at or under five minutes as
-# unallocated, and unallocated jobs only run when no allocated job wants the slot, so a
-# worker without this is preempted by allocated work whatever its priority. Set it to
-# roughly one job: long enough to finish a unit of work, short enough to be placed
-# quickly, since a shorter request fits the allocation grid sooner.
-DEFAULT_WORKER_MIN_RUNTIME = timedelta(minutes=45)
+# Environment variable carrying a worker's own experiment name, set at launch, so the
+# worker can tell whether the drain list names it.
+_WORKER_NAME_ENV_VAR = "RSLP_WORKER_NAME"
 
-# Arguments this worker appends to every entry it runs, as a shell-quoted string.
-#
-# Appended last, so they beat the values the supervisor baked into the entry. That is
-# what lets one queue feed pools with different hardware: a GPU-memory knob like
-# --batch_size has to follow the worker, not the job, once H100s and A100s share a
-# queue. Kept general rather than a batch_size field, since the next such knob will
-# want the same treatment.
-WORKER_EXTRA_ARGS_ENV = "RSLP_WORKER_EXTRA_ARGS"
+# Ignore a drain list older than this. Its publisher rewrites it regularly, so a stale
+# one means nothing is maintaining it, and it would otherwise retire every worker.
+_DRAIN_STALE_SECONDS = 1800
+
+# Backoff between reopening a closed entry stream, and its ceiling.
+_RECONNECT_BACKOFF_SECONDS = 2
+_MAX_RECONNECT_SLEEP = 30
 
 
-# Environment variable carrying a worker's own experiment name, set at launch. Beaker
-# does not inject the experiment name, and the drain list names workers, so the worker
-# has to be told who it is.
-WORKER_NAME_ENV_VAR = "RSLP_WORKER_NAME"
-
-# Ignore a drain list older than this. The supervisor rewrites the list every cycle, so
-# a stale one means the supervisor is gone; without this the last list it wrote would
-# keep retiring workers until the pool emptied.
-DRAIN_STALE_SECONDS = 1800
-
-# How often the prefetch thread and the main loop recheck their stop and idle state.
-PREFETCH_POLL_SECONDS = 1
-
-# Backoff between reopening a closed entry stream, and its ceiling. Linear and small:
-# a close usually means "nothing to hand out just now", so the worker should come back
-# promptly, but never in a tight loop.
-RECONNECT_BACKOFF_SECONDS = 2
-MAX_RECONNECT_SLEEP = 30
-
-# How long to wait for the prefetch thread to stop on exit. It terminates its
-# subprocess when stopped, so this only needs to cover that.
-PREFETCH_JOIN_SECONDS = 60
-
-# Prefix of the directory a worker creates under the temp dir for prefetched data.
-PREFETCH_ROOT_PREFIX = "rslp-prefetch-"
-
-
-def get_cleanup_signal_handler(tmp_dir: str) -> Callable[[int, Any], None]:
+def get_cleanup_signal_handler(
+    tmp_dir: str,
+) -> Callable[[int, FrameType | None], None]:
     """Make a signal handler that cleans up the specified directory before exiting.
 
     This should be passed as the handler to signal.signal.
@@ -116,7 +90,7 @@ def get_cleanup_signal_handler(tmp_dir: str) -> Callable[[int, Any], None]:
         tmp_dir: the directory to delete when the signal is received.
     """
 
-    def cleanup_signal_handler(signo: int, stack_frame: Any) -> None:
+    def cleanup_signal_handler(signo: int, stack_frame: FrameType | None) -> None:
         logger.error(f"cleanup_signal_handler: caught signal {signo}")
         shutil.rmtree(tmp_dir)
         sys.exit(1)
@@ -126,16 +100,12 @@ def get_cleanup_signal_handler(tmp_dir: str) -> Callable[[int, Any], None]:
 
 def _stop_on_termination(
     stop: threading.Event, in_flight: set[str]
-) -> Callable[[int, Any], None]:
+) -> Callable[[int, FrameType | None], None]:
     """Make a SIGTERM handler that stops claiming entries and exits.
 
-    Beaker sends SIGTERM about five minutes before it kills a preempted job. The held
-    entries are deliberately not rejected: Beaker refills a freed claim slot within
-    milliseconds, so each rejection traded one entry for another that the exiting
-    worker then stranded, and the head of the queue (retries first) was what it took.
-    Left claimed, they are re-offered once this worker's heartbeat goes stale. The work
-    itself is lost either way, since a job is only marked complete once every window in
-    it is written.
+    Beaker sends SIGTERM a few minutes before it kills a preempted job. Held entries
+    are left claimed rather than rejected: Beaker refills a freed claim slot at once,
+    so a rejection would only hand the exiting worker another entry to strand.
 
     Args:
         stop: set to stop the prefetcher taking entries off the channel.
@@ -145,11 +115,10 @@ def _stop_on_termination(
         a handler to pass to signal.signal.
     """
 
-    def handler(signo: int, stack_frame: Any) -> None:
+    def handler(signo: int, stack_frame: FrameType | None) -> None:
         stop.set()
         logger.error(
-            "caught signal %d; exiting and leaving entries %s claimed for the "
-            "supervisor to re-offer",
+            "caught signal %d; exiting and leaving entries %s claimed",
             signo,
             sorted(in_flight),
         )
@@ -158,25 +127,22 @@ def _stop_on_termination(
     return handler
 
 
-def _force_exit_after(seconds: int) -> threading.Timer:
+def _force_exit_after(seconds: float) -> threading.Timer:
     """Start a daemon timer that hard-exits the process after `seconds`.
 
-    Used to bound the queue channel's shutdown, which can block forever. os._exit is
-    deliberate: sys.exit only raises in the calling thread, which is exactly the thread
-    already stuck inside the join we are trying to escape.
+    os._exit rather than sys.exit, which would only raise in the timer's thread and not
+    in the thread stuck in the channel's shutdown.
 
     Args:
         seconds: how long to wait before forcing the exit.
 
     Returns:
-        the started timer, so a caller that shuts down cleanly can cancel it.
+        the started timer, to cancel once the shutdown returns.
     """
 
     def bail() -> None:
         logger.error(
-            "queue channel shutdown exceeded %d seconds; forcing exit so the worker "
-            "does not hold its GPU while unable to claim work",
-            seconds,
+            "queue channel shutdown exceeded %s seconds; forcing exit", seconds
         )
         os._exit(1)
 
@@ -187,21 +153,14 @@ def _force_exit_after(seconds: int) -> threading.Timer:
 
 
 def _should_drain(drain_path: str, worker_name: str | None) -> bool:
-    """Whether this worker has been asked to retire.
+    """Whether the drain list names this worker, asking it to retire.
 
-    Checked between jobs, never during one. A worker that is over the capacity target
-    still owns a claimed job and there is no intra-job checkpointing, so the only free
-    moment to stop is after one job is done and before the next is claimed. Retiring
-    there costs nothing and hands the GPU back within one job.
-
-    Never raises: a worker that cannot read the list keeps working. Failing to shrink
-    the pool is a much smaller problem than a transient storage error emptying it.
-
-    A worker that was never told its name cannot be named in the list, so it returns
-    early rather than reading the list once per job to learn nothing.
+    The list is JSON, {"written": <unix time>, "workers": [<names>]}. It is checked
+    between entries, the only point a worker can stop without losing work. Never
+    raises: a worker that cannot read the list keeps working.
 
     Args:
-        drain_path: the drain list the supervisor publishes.
+        drain_path: the drain list's path.
         worker_name: this worker's experiment name, or None if it was not told.
 
     Returns:
@@ -216,13 +175,8 @@ def _should_drain(drain_path: str, worker_name: str | None) -> bool:
         with upath.open() as f:
             published = json.load(f)
         age = time.time() - float(published["written"])
-        if age > DRAIN_STALE_SECONDS:
-            logger.warning(
-                "ignoring drain list written %.0fs ago (over the %ds staleness "
-                "limit); assuming no supervisor is publishing it",
-                age,
-                DRAIN_STALE_SECONDS,
-            )
+        if age > _DRAIN_STALE_SECONDS:
+            logger.warning("ignoring drain list written %.0fs ago", age)
             return False
         return worker_name in published["workers"]
     except Exception:
@@ -230,35 +184,60 @@ def _should_drain(drain_path: str, worker_name: str | None) -> bool:
         return False
 
 
+def _empty_dir(path: str) -> None:
+    """Delete everything inside a directory, keeping the directory."""
+    shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path, exist_ok=True)
+
+
+class PrefetchSpec(TypedDict):
+    """How a worker prefetches an entry ahead of its turn (see _Prefetcher)."""
+
+    workflow: str
+    scratch_arg: str
+
+
+class _RequiredEntryInput(TypedDict):
+    project: str
+    workflow: str
+    args: list[str]
+
+
+class _EntryInput(_RequiredEntryInput, total=False):
+    """A queue entry's input, as written by write_jobs."""
+
+    prefetch: PrefetchSpec
+
+
 @dataclass
 class _Claimed:
-    """One claimed entry on its way from the channel to the main thread."""
+    """One claimed entry, handed from the prefetch thread to the main thread."""
 
     entry_id: str
-    entry_input: dict[str, Any]
+    entry_input: _EntryInput
     # Appended to the entry's args when it runs, pointing it at its prefetched data.
     extra_args: list[str] = field(default_factory=list)
-    # Set when prefetching failed, so the main thread rejects the entry instead.
+    entry_dir: str | None = None
+    # Set when prefetching failed, so the main thread fails the entry.
     error: Exception | None = None
 
 
 def _run_prefetch_subprocess(cmd: list[str], stop: threading.Event) -> None:
     """Run a prefetch command, terminating it early if `stop` is set.
 
-    A subprocess rather than a thread because the main process holds a CUDA context
-    once it has run one job, and the data pipelines fork worker pools, which is not
-    safe after CUDA is initialized.
+    A subprocess because the main process holds a CUDA context after its first job,
+    and the data pipelines fork, which is unsafe once CUDA is initialized.
 
     Args:
         cmd: the command to run.
-        stop: set when the worker is exiting and the prefetch is no longer wanted.
+        stop: set when the worker is exiting.
 
     Raises:
         RuntimeError: if the command fails or is stopped.
     """
     proc = subprocess.Popen(cmd)  # nosec
     while proc.poll() is None:
-        if stop.wait(PREFETCH_POLL_SECONDS):
+        if stop.wait(_PREFETCH_POLL_SECONDS):
             proc.terminate()
             proc.wait()
             raise RuntimeError("prefetch stopped because the worker is exiting")
@@ -269,23 +248,25 @@ def _run_prefetch_subprocess(cmd: list[str], stop: threading.Event) -> None:
 class _Prefetcher(threading.Thread):
     """Takes entries off the channel and prefetches each one ahead of its turn.
 
-    An entry opts in with a "prefetch" field, {"args": [...], "scratch_arg": "--x"}:
-    the worker runs the entry's workflow in a subprocess with `args` and
-    `scratch_arg <dir>` appended, then runs it for real with only `scratch_arg <dir>`
-    appended. `<dir>` does not exist yet but its parent does.
+    An entry opts in with a "prefetch" key in its queue input, set by write_jobs:
+    {"workflow": "...", "scratch_arg": "--x"}. That workflow runs first, in a
+    subprocess, with the entry's args plus `scratch_arg <dir>`, and writes what the
+    main workflow needs to `<dir>`. The main workflow then gets `scratch_arg <dir>` too.
 
-    Overlap needs the queue's max_claimed_entries at 2, so that Beaker hands over the
-    next entry while the current one is still running. With one claim, or entries
-    without the field, the worker runs in the same serial order as before.
+    Prefetching needs max_claimed_entries at 2; with 1, entries run serially. The
+    thread stops after idle_timeout with no entry arriving, waiting, or running, or
+    when the server closes the channel.
     """
 
     def __init__(
         self,
-        rx: Any,
+        rx: BeakerEntryReceiver,
         in_flight: set[str],
         scratch_root: str,
         flush_messages: bool,
         worker_args: list[str],
+        idle_timeout: float,
+        idle_since: float,
     ) -> None:
         """Set up the prefetcher.
 
@@ -294,8 +275,10 @@ class _Prefetcher(threading.Thread):
             in_flight: ids of entries this worker holds, shared with the main thread.
             scratch_root: directory to create each entry's prefetch directory in.
             flush_messages: skip prefetching, since nothing will run.
-            worker_args: the worker's own args, appended as for the real run so the
-                prefetch prepares the same job the real run expects.
+            worker_args: the worker's own args, appended as for the real run.
+            idle_timeout: seconds of idleness before the thread stops.
+            idle_since: when the worker last had work, carried over from the previous
+                channel so reconnecting does not restart the idle clock.
         """
         super().__init__(name="prefetcher", daemon=True)
         self.rx = rx
@@ -303,53 +286,59 @@ class _Prefetcher(threading.Thread):
         self.scratch_root = scratch_root
         self.flush_messages = flush_messages
         self.worker_args = worker_args
-        # Size one, so at most one entry is prefetched ahead of the running one.
+        self.idle_timeout = idle_timeout
+        self.idle_since = idle_since
+        # At most one entry is prefetched ahead of the running one.
         self.ready: Queue[_Claimed] = Queue(maxsize=1)
-        # Set while an entry has been taken off the channel but not yet handed over.
-        self.busy = threading.Event()
+        # Set by the main thread while it processes an entry.
+        self.running = threading.Event()
         self.stop = threading.Event()
-        # Set when the server ended the entry stream. Distinct from `stop`, which is
-        # the worker shutting the prefetcher down on its way out.
+        # Set when the server closed the channel, as opposed to the worker stopping.
         self.channel_closed = threading.Event()
+        self.error: BaseException | None = None
 
     def run(self) -> None:
         """Prefetch entries until stopped or the channel closes."""
+        try:
+            self._run()
+        except BaseException as e:
+            logger.exception("prefetch thread failed")
+            self.error = e
+
+    def _run(self) -> None:
         while not self.stop.is_set():
             try:
-                batch = self.rx.rx.get(block=True, timeout=PREFETCH_POLL_SECONDS)
+                batch = self.rx.rx.get(block=True, timeout=_PREFETCH_POLL_SECONDS)
             except QueueEmpty:
+                if self.running.is_set() or not self.ready.empty():
+                    self.idle_since = time.monotonic()
+                elif time.monotonic() - self.idle_since >= self.idle_timeout:
+                    logger.info("no entries for %s seconds", self.idle_timeout)
+                    return
                 continue
-            # The SDK sends None when the server ends the entry stream. That happens
-            # routinely when it has nothing to hand out, so it means "reopen", not
-            # "stop": the caller reconnects and only idle_timeout ends the worker.
+            # beaker-py sends None when the server ends the stream, which happens
+            # routinely, so the worker reconnects rather than exiting.
             if batch is None:
                 self.channel_closed.set()
                 return
             for worker_input in batch:
                 if self.stop.is_set():
-                    # Delivered after the worker began exiting. Rejecting it would
-                    # only free a slot for Beaker to fill again, so leave it claimed.
-                    logger.info(
-                        "worker is exiting; leaving entry %s claimed",
-                        worker_input.metadata.entry_id,
-                    )
-                    continue
-                self.busy.set()
+                    # Left claimed; the queue re-offers it once the claim goes stale.
+                    return
                 claimed = _Claimed(
                     entry_id=worker_input.metadata.entry_id,
-                    entry_input=pb2_to_dict(worker_input.input),
+                    entry_input=cast(_EntryInput, pb2_to_dict(worker_input.input)),
                 )
                 self.in_flight.add(claimed.entry_id)
                 if not self.flush_messages:
                     self._prefetch(claimed)
                 while not self.stop.is_set():
                     try:
-                        self.ready.put(claimed, timeout=PREFETCH_POLL_SECONDS)
+                        self.ready.put(claimed, timeout=_PREFETCH_POLL_SECONDS)
                         break
                     except QueueFull:
                         continue
-                # If stopped, the entry stays claimed for the supervisor to re-offer.
-                self.busy.clear()
+            self.idle_since = time.monotonic()
 
     def _prefetch(self, claimed: _Claimed) -> None:
         """Run the entry's prefetch step, if it has one.
@@ -360,16 +349,18 @@ class _Prefetcher(threading.Thread):
         prefetch = claimed.entry_input.get("prefetch")
         if prefetch is None:
             return
-        entry_dir = tempfile.mkdtemp(dir=self.scratch_root)
-        scratch_args = [prefetch["scratch_arg"], os.path.join(entry_dir, "scratch")]
+        claimed.entry_dir = tempfile.mkdtemp(dir=self.scratch_root)
+        scratch_args = [
+            prefetch["scratch_arg"],
+            os.path.join(claimed.entry_dir, "scratch"),
+        ]
         cmd = [
             sys.executable,
             "-m",
             "rslp.main",
             claimed.entry_input["project"],
-            claimed.entry_input["workflow"],
+            prefetch["workflow"],
             *claimed.entry_input["args"],
-            *prefetch["args"],
             *self.worker_args,
             *scratch_args,
         ]
@@ -377,33 +368,198 @@ class _Prefetcher(threading.Thread):
         try:
             _run_prefetch_subprocess(cmd, self.stop)
             claimed.extra_args = scratch_args
-            logger.info("prefetched entry %s", claimed.entry_id)
         except Exception as e:
             logger.exception("prefetch failed for entry %s", claimed.entry_id)
             claimed.error = e
-            # The run that would delete it never happens for a failed prefetch, and a
-            # download that fails late leaves most of a block's imagery behind.
-            shutil.rmtree(entry_dir, ignore_errors=True)
 
 
-def _remove_stale_scratch_roots() -> None:
-    """Delete prefetch roots left by earlier workers in this container.
+class _QueueWorker:
+    """Runs entries from one queue registration, reopening the channel as needed."""
 
-    A worker that exits without its normal teardown (SIGTERM, too many errors, the
-    shutdown watchdog) leaves its root behind, and a restarted worker starts a new one
-    in the same container. One worker runs per container, so any root found at startup
-    is garbage; each can hold tens of GB of imagery.
-    """
-    pattern = os.path.join(tempfile.gettempdir(), PREFETCH_ROOT_PREFIX + "*")
-    for root in glob.glob(pattern):
-        logger.info("removing stale prefetch directory %s", root)
-        shutil.rmtree(root, ignore_errors=True)
+    def __init__(
+        self,
+        retries: int,
+        retry_sleep: int,
+        max_retry_sleep: int,
+        idle_timeout: float,
+        flush_messages: bool,
+        worker_args: list[str],
+        drain_path: str | None,
+        scratch_root: str,
+    ) -> None:
+        """Set up the worker; see worker_pipeline for the arguments."""
+        self.retries = retries
+        self.retry_sleep = retry_sleep
+        self.max_retry_sleep = max_retry_sleep
+        self.idle_timeout = idle_timeout
+        self.flush_messages = flush_messages
+        self.worker_args = worker_args
+        self.drain_path = drain_path
+        self.scratch_root = scratch_root
+        self.worker_name = os.environ.get(_WORKER_NAME_ENV_VAR)
+        self.on_main_thread = threading.current_thread() is threading.main_thread()
+        # Ids of the entries this worker holds, shared with the prefetch thread.
+        self.in_flight: set[str] = set()
+        self.consecutive_errors = 0
+        self.idle_since = time.monotonic()
 
+    def run(
+        self, beaker: Beaker, queue: BeakerQueue, worker: BeakerQueueWorker
+    ) -> None:
+        """Process entries until idle, drained, or failing, reconnecting as needed."""
+        reconnects = 0
+        while self._run_channel(beaker, queue, worker):
+            reconnects += 1
+            idle_for = time.monotonic() - self.idle_since
+            logger.info(
+                "queue closed the entry stream (reconnect %d, idle %.0fs of %.0fs)",
+                reconnects,
+                idle_for,
+                self.idle_timeout,
+            )
+            if idle_for >= self.idle_timeout:
+                return
+            time.sleep(
+                min(_RECONNECT_BACKOFF_SECONDS * reconnects, _MAX_RECONNECT_SLEEP)
+            )
 
-def _empty_dir(path: str) -> None:
-    """Delete everything inside a directory, keeping the directory."""
-    shutil.rmtree(path, ignore_errors=True)
-    os.makedirs(path, exist_ok=True)
+    def _run_channel(
+        self, beaker: Beaker, queue: BeakerQueue, worker: BeakerQueueWorker
+    ) -> bool:
+        """Process entries on one channel.
+
+        Returns:
+            whether the server closed the channel and the worker should reconnect.
+        """
+        watchdog: threading.Timer | None = None
+        try:
+            with beaker.queue.worker_channel(queue, worker) as (tx, rx):
+                prefetcher = _Prefetcher(
+                    rx,
+                    self.in_flight,
+                    self.scratch_root,
+                    self.flush_messages,
+                    self.worker_args,
+                    self.idle_timeout,
+                    self.idle_since,
+                )
+                if self.on_main_thread:
+                    signal.signal(
+                        signal.SIGTERM,
+                        _stop_on_termination(prefetcher.stop, self.in_flight),
+                    )
+                prefetcher.start()
+                reconnect = False
+                try:
+                    reconnect = self._process_entries(prefetcher, tx)
+                finally:
+                    prefetcher.stop.set()
+                    prefetcher.join(timeout=_PREFETCH_JOIN_SECONDS)
+                    self.idle_since = prefetcher.idle_since
+                    if reconnect:
+                        # Drop data prefetched for entries that never ran.
+                        _empty_dir(self.scratch_root)
+                        self.in_flight.clear()
+                    else:
+                        if self.in_flight:
+                            logger.info(
+                                "exiting; leaving entries %s claimed",
+                                sorted(self.in_flight),
+                            )
+                        watchdog = _force_exit_after(_SHUTDOWN_GRACE_SECONDS)
+            return reconnect
+        finally:
+            # Reached only once the channel's shutdown returned.
+            if watchdog is not None:
+                watchdog.cancel()
+
+    def _process_entries(self, prefetcher: _Prefetcher, tx: BeakerEntrySender) -> bool:
+        """Run entries as the prefetcher hands them over.
+
+        Returns:
+            whether the loop ended because the server closed the channel.
+        """
+        while True:
+            # Before taking the next entry, the only point the worker can stop
+            # without losing work.
+            if self.drain_path is not None and _should_drain(
+                self.drain_path, self.worker_name
+            ):
+                logger.info("worker %s is on the drain list; exiting", self.worker_name)
+                return False
+            claimed = self._next_ready(prefetcher)
+            if claimed is None:
+                return prefetcher.channel_closed.is_set()
+            prefetcher.running.set()
+            try:
+                self._run_entry(claimed, tx)
+            finally:
+                self.in_flight.discard(claimed.entry_id)
+                prefetcher.running.clear()
+                if claimed.entry_dir is not None:
+                    shutil.rmtree(claimed.entry_dir, ignore_errors=True)
+
+    def _next_ready(self, prefetcher: _Prefetcher) -> _Claimed | None:
+        """The next entry, or None once the prefetch thread stops."""
+        while True:
+            try:
+                return prefetcher.ready.get(timeout=_PREFETCH_POLL_SECONDS)
+            except QueueEmpty:
+                pass
+            if not prefetcher.is_alive():
+                if prefetcher.channel_closed.is_set():
+                    # A waiting entry cannot be answered on the closed channel; it is
+                    # left claimed and re-offered.
+                    return None
+                try:
+                    return prefetcher.ready.get_nowait()
+                except QueueEmpty:
+                    pass
+                if prefetcher.error is not None:
+                    raise RuntimeError("prefetch thread failed") from prefetcher.error
+                return None
+
+    def _run_entry(self, claimed: _Claimed, tx: BeakerEntrySender) -> None:
+        """Run one entry and answer it: done on success, rejected on failure."""
+        logger.info("processing entry %s", claimed.entry_id)
+        try:
+            if claimed.error is not None:
+                raise claimed.error
+            if not self.flush_messages:
+                entry = claimed.entry_input
+                logger.debug("worker received message %s", entry)
+                run_workflow(
+                    entry["project"],
+                    entry["workflow"],
+                    entry["args"] + self.worker_args + claimed.extra_args,
+                )
+            tx.send(claimed.entry_id, done=True)
+            self.consecutive_errors = 0
+        except Exception as e:
+            self.consecutive_errors += 1
+            logger.exception(
+                "encountered error while processing message %s (%d/%d consecutive errors)",
+                claimed.entry_input,
+                self.consecutive_errors,
+                self.retries,
+            )
+            # Beaker never releases a claim on its own, so an unanswered entry stays
+            # claimed until it expires.
+            try:
+                tx.send(
+                    claimed.entry_id,
+                    rejection=f"{type(e).__name__}: {e}"[:_REJECTION_CHARS],
+                )
+            except Exception:
+                logger.exception("could not reject entry %s", claimed.entry_id)
+            if self.consecutive_errors >= self.retries:
+                raise
+            time.sleep(
+                min(
+                    self.retry_sleep * 2 ** (self.consecutive_errors - 1),
+                    self.max_retry_sleep,
+                )
+            )
 
 
 def worker_pipeline(
@@ -411,213 +567,58 @@ def worker_pipeline(
     retries: int = 3,
     retry_sleep: int = 60,
     max_retry_sleep: int = 600,
-    idle_timeout: int = 10,
+    idle_timeout: float = 10,
     flush_messages: bool = False,
+    worker_args: list[str] | None = None,
     drain_path: str | None = None,
 ) -> None:
     """Start a worker to run jobs from a Beaker queue.
 
     The job dict including rslp project, workflow, and arguments to pass must be
-    written to the queue. It may also carry a "prefetch" field, see _Prefetcher.
+    written to the queue. It may also carry a "prefetch" key, see _Prefetcher.
+
+    A failed entry is rejected, so it does not stay claimed. If the server closes the
+    entry stream, the worker reopens it until idle_timeout passes without work.
 
     Args:
         queue_name: the name of the Beaker queue.
-        retries: terminate after this many errors in a row, so a worker gives up when
-            it is failing systematically but not on a few scattered bad jobs. A "retry"
-            may run a different job than the one that failed. The count resets on every
-            success.
-        retry_sleep: base seconds to sleep after an error, doubled per consecutive
-            error, since a worker failing repeatedly is usually failing for a reason
-            that outlasts one entry.
+        retries: retry for this many consecutive errors before terminating. A "retry"
+            may run a different job than the one that originally caused failure. This
+            ensures workers will complete most of the jobs before they terminate due to
+            errors. The count resets on every success.
+        retry_sleep: seconds to sleep after an error, doubled for each consecutive
+            error. Sleeping helps in case there is an error due to rate limiting.
         max_retry_sleep: cap on that doubling.
         idle_timeout: seconds before we terminate if there is no activity.
         flush_messages: whether to just flesh messages without actually running the
             requested workflows. This is to just delete all the messages in a topic.
-        drain_path: a list of worker names the supervisor wants to retire, checked
-            between jobs. Pass None to never retire early.
+        worker_args: args appended to every entry this worker runs, overriding the
+            entry's own, e.g. a smaller --window_size on GPUs with less memory.
+        drain_path: a drain list (see _should_drain) checked between entries, so the
+            worker can be retired without interrupting a job, or None.
     """
-    # Read once: it cannot change while the worker runs, and a bad value should be
-    # reported at startup rather than on whichever entry happens to be next.
-    worker_args = shlex.split(os.environ.get(WORKER_EXTRA_ARGS_ENV, ""))
-    if worker_args:
-        logger.info("appending worker args to every entry: %s", worker_args)
-
-    def process_message(json_data: dict[str, Any], extra_args: list[str]) -> None:
-        logger.debug("worker received message %s", json_data)
-        rslp_project = json_data["project"]
-        rslp_workflow = json_data["workflow"]
-        # Last wins in jsonargparse, so the worker's own args override the entry's.
-        workflow_args = json_data["args"] + extra_args + worker_args
-        run_workflow(rslp_project, rslp_workflow, workflow_args)
-
-    def next_ready(
-        prefetcher: _Prefetcher, idle_since: float
-    ) -> tuple[_Claimed | None, float]:
-        """The next prefetched entry, or None with the idle clock to carry forward.
-
-        Idle only counts while nothing is being prefetched, since a prefetch can take
-        minutes. The clock is returned so it survives a reconnect: a server that keeps
-        ending the stream must not reset the worker's patience each time.
-        """
-        while True:
-            try:
-                return prefetcher.ready.get(timeout=PREFETCH_POLL_SECONDS), idle_since
-            except QueueEmpty:
-                pass
-            if not prefetcher.is_alive():
-                return None, idle_since
-            if prefetcher.busy.is_set():
-                idle_since = time.monotonic()
-            elif time.monotonic() - idle_since >= idle_timeout:
-                return None, idle_since
-
     with Beaker.from_env(default_workspace=DEFAULT_WORKSPACE) as beaker:
         queue = beaker.queue.get(queue_name)
         worker = beaker.queue.create_worker(queue)
         logger.info("listening for messages on %s", queue_name)
 
-        consecutive_errors = 0
-        watchdog: threading.Timer | None = None
-        worker_name = os.environ.get(WORKER_NAME_ENV_VAR)
-        _remove_stale_scratch_roots()
-        scratch_root = tempfile.mkdtemp(prefix=PREFETCH_ROOT_PREFIX)
-        in_flight: set[str] = set()
-        # The server ends the entry stream routinely when it has nothing to hand out,
-        # which the SDK reports as a closed channel rather than an error. Treating that
-        # as the end of the worker made every idle worker exit within seconds, and under
-        # a restarting container that became a hot loop that never claimed anything.
-        # Reopen instead, reusing the same registration, and let idle_timeout decide.
-        idle_since = time.monotonic()
-        reconnects = 0
-        while True:
-            with beaker.queue.worker_channel(queue, worker) as (tx, rx):
-                prefetcher = _Prefetcher(
-                    rx, in_flight, scratch_root, flush_messages, worker_args
-                )
-                signal.signal(
-                    signal.SIGTERM, _stop_on_termination(prefetcher.stop, in_flight)
-                )
-                prefetcher.start()
-                try:
-                    while True:
-                        # Before taking the next entry, not after. With prefetching the
-                        # next entry may already be claimed; it is left claimed on the
-                        # way out and the supervisor re-offers it.
-                        if drain_path is not None and _should_drain(
-                            drain_path, worker_name
-                        ):
-                            logger.info(
-                                "worker %s is on the drain list; exiting to hand back its "
-                                "slot",
-                                worker_name,
-                            )
-                            break
-
-                        claimed, idle_since = next_ready(prefetcher, idle_since)
-                        if claimed is None:
-                            break
-                        entry_id = claimed.entry_id
-                        entry_input = claimed.entry_input
-                        logger.info("processing entry %s", entry_id)
-
-                        try:
-                            if claimed.error is not None:
-                                raise claimed.error
-                            if not flush_messages:
-                                process_message(entry_input, claimed.extra_args)
-                            tx.send(entry_id, done=True)
-                            in_flight.discard(entry_id)
-                            consecutive_errors = 0
-                        except Exception as e:
-                            consecutive_errors += 1
-                            # exc_info so the traceback survives: without it only the
-                            # exception's message reaches the logs, which is rarely
-                            # enough to locate a failure inside the model or dataset.
-                            logger.exception(
-                                "encountered error while processing message %s (%d/%d consecutive errors)",
-                                entry_input,
-                                consecutive_errors,
-                                retries,
-                            )
-                            # Release the claim: Beaker never releases one on its own, so an
-                            # unanswered entry stays CLAIMED and its job counts as in flight
-                            # until the claim goes stale. REJECTED does not, so the
-                            # supervisor re-enqueues on its next cycle.
-                            try:
-                                tx.send(
-                                    entry_id,
-                                    rejection=f"{type(e).__name__}: {e}"[
-                                        :REJECTION_CHARS
-                                    ],
-                                )
-                            except Exception:
-                                # Not worth losing the run over: the entry just goes stale.
-                                logger.exception("could not reject entry %s", entry_id)
-                            in_flight.discard(entry_id)
-                            if consecutive_errors >= retries:
-                                raise
-                            time.sleep(
-                                min(
-                                    retry_sleep * 2 ** (consecutive_errors - 1),
-                                    max_retry_sleep,
-                                )
-                            )
-                        finally:
-                            # The prefetched data is only needed for this one run.
-                            if claimed.extra_args:
-                                shutil.rmtree(
-                                    os.path.dirname(claimed.extra_args[-1]),
-                                    ignore_errors=True,
-                                )
-                finally:
-                    reconnecting = prefetcher.channel_closed.is_set()
-                    prefetcher.stop.set()
-                    prefetcher.join(timeout=PREFETCH_JOIN_SECONDS)
-                    # Anything still held was claimed but never run. It is left claimed
-                    # rather than rejected: a rejection frees a slot that Beaker fills
-                    # at once, handing this exiting worker another entry to strand.
-                    # The supervisor re-offers it once this worker's heartbeat stops.
-                    if reconnecting:
-                        # Nothing is running now. A job prefetched on this channel but
-                        # not yet run is dropped with its prefetcher, and its data would
-                        # otherwise stay on disk for the life of the container. The entry
-                        # is delivered again or re-offered, and prefetched afresh.
-                        _empty_dir(scratch_root)
-                    else:
-                        if in_flight:
-                            logger.info(
-                                "exiting; leaving entries %s claimed for the "
-                                "supervisor to re-offer",
-                                sorted(in_flight),
-                            )
-                        in_flight.clear()
-                        shutil.rmtree(scratch_root, ignore_errors=True)
-                        # The channel teardown that follows joins a thread that can be
-                        # stuck in the SDK's bidirectional stream, which would hang the
-                        # worker with its GPU held. Everything durable is written by
-                        # now, so bound it.
-                        watchdog = _force_exit_after(SHUTDOWN_GRACE_SECONDS)
-
-            if not reconnecting:
-                break
-            reconnects += 1
-            idle_for = time.monotonic() - idle_since
-            logger.info(
-                "queue closed the entry stream (reconnect %d, idle %.0fs of %ds)",
-                reconnects,
-                idle_for,
-                idle_timeout,
-            )
-            if idle_for >= idle_timeout:
-                logger.info("idle for %ds; exiting", idle_timeout)
-                break
-            # A server that closes immediately must not become a reconnect spin.
-            time.sleep(min(RECONNECT_BACKOFF_SECONDS * reconnects, MAX_RECONNECT_SLEEP))
-
-        # Reaching here means the teardown returned, so the channel closed cleanly and
-        # the watchdog has nothing left to guard.
-        if watchdog is not None:
-            watchdog.cancel()
+        queue_worker = _QueueWorker(
+            retries=retries,
+            retry_sleep=retry_sleep,
+            max_retry_sleep=max_retry_sleep,
+            idle_timeout=idle_timeout,
+            flush_messages=flush_messages,
+            worker_args=worker_args or [],
+            drain_path=drain_path,
+            scratch_root=tempfile.mkdtemp(prefix="rslp-prefetch-"),
+        )
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        try:
+            queue_worker.run(beaker, queue, worker)
+        finally:
+            if queue_worker.on_main_thread:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            shutil.rmtree(queue_worker.scratch_root, ignore_errors=True)
 
 
 def launch_workers(
@@ -631,12 +632,13 @@ def launch_workers(
     weka_mounts: list[WekaMount] = [],
     extra_env_vars: dict[str, str] | None = None,
     extra_env_secrets: dict[str, str] | None = None,
-    drain_path: str | None = None,
-    idle_timeout: int | None = None,
-    name_prefix: str = "worker",
-    min_runtime: timedelta = DEFAULT_WORKER_MIN_RUNTIME,
-    auto_resume: bool = True,
+    min_runtime: timedelta = DEFAULT_MIN_RUNTIME,
     gcp_credentials_secret: str | None = None,
+    worker_args: list[str] | None = None,
+    idle_timeout: int | None = None,
+    drain_path: str | None = None,
+    name_prefix: str = "worker",
+    auto_resume: bool | None = None,
 ) -> None:
     """Start workers for the prediction jobs.
 
@@ -654,23 +656,20 @@ def launch_workers(
         extra_env_secrets: additional environment variables to set on each worker from
             Beaker secrets, mapping environment variable name to the name of the Beaker
             secret (in the target workspace) to read its value from.
-        idle_timeout: seconds a worker waits for new work before exiting. Left unset,
-            the worker's own default applies. Raise it when a supervisor refills the
-            queue on a cycle, so a worker does not quit the moment the queue drains and
-            have to pay container start again.
-        drain_path: the drain list to pass to each worker, so the launcher can
-            retire workers by name without interrupting a job.
-        name_prefix: prefix for each worker's experiment name. Pass a value unique to
-            the run so its launcher can count its own workers by name; the default
-            makes every run's workers indistinguishable.
-        min_runtime: how long the scheduler should let a worker run before it may be
-            preempted. Above five minutes the job counts as allocated; at or below it
-            the job is unallocated and yields to any allocated work.
-        gcp_credentials_secret: Beaker secret holding the GCP service account key,
-            or None for the shared default. One run can use its own identity this
-            way without moving every other rslp job onto it.
-        auto_resume: whether Beaker replaces the job when it is preempted. Without it a
-            preempted worker is simply gone.
+        min_runtime: how long to protect each (preemptible) worker job from
+            preemption.
+        gcp_credentials_secret: Beaker secret holding the GCP service account key, or
+            None for the default.
+        worker_args: args each worker appends to every entry it runs (see
+            worker_pipeline).
+        idle_timeout: seconds a worker waits for new work before exiting, or None for
+            the worker's default.
+        drain_path: the drain list each worker checks between entries (see
+            worker_pipeline), or None.
+        name_prefix: prefix for each worker's experiment name, which is also the name
+            the drain list uses.
+        auto_resume: whether Beaker replaces a preempted worker, or None for Beaker's
+            default.
     """
     if extra_env_vars is None:
         extra_env_vars = {}
@@ -684,18 +683,12 @@ def launch_workers(
         BeakerEnvVar(name=env_name, secret=secret_name)
         for env_name, secret_name in extra_env_secrets.items()
     ]
-    base_env_vars = get_base_env_vars(use_weka_prefix=False)
     with Beaker.from_env(default_workspace=DEFAULT_WORKSPACE) as beaker:
         for _ in tqdm.tqdm(range(num_workers)):
-            # Named up front so the worker can be told its own name, which is how the
-            # drain list addresses it.
-            unique_id = str(uuid.uuid4())[0:8]
-            worker_name = f"{name_prefix}_{unique_id}"
-            env_vars = (
-                base_env_vars
-                + extra_beaker_env_vars
-                + [BeakerEnvVar(name=WORKER_NAME_ENV_VAR, value=worker_name)]
-            )
+            worker_name = f"{name_prefix}_{str(uuid.uuid4())[0:8]}"
+            env_vars = get_base_env_vars(use_weka_prefix=False)
+            env_vars += extra_beaker_env_vars
+            env_vars.append(BeakerEnvVar(name=_WORKER_NAME_ENV_VAR, value=worker_name))
 
             datasets = [
                 create_gcp_credentials_mount(gcp_credentials_secret)
@@ -716,11 +709,16 @@ def launch_workers(
                     "--queue_name",
                     queue_name,
                     *(
-                        []
-                        if idle_timeout is None
-                        else ["--idle_timeout", str(idle_timeout)]
+                        ["--worker_args", json.dumps(worker_args)]
+                        if worker_args
+                        else []
                     ),
-                    *([] if drain_path is None else ["--drain_path", drain_path]),
+                    *(
+                        ["--idle_timeout", str(idle_timeout)]
+                        if idle_timeout is not None
+                        else []
+                    ),
+                    *(["--drain_path", drain_path] if drain_path else []),
                 ],
                 constraints=BeakerConstraints(
                     cluster=cluster,
@@ -742,7 +740,7 @@ def write_jobs(
     rslp_workflow: str,
     args_list: list[list[str]],
     expires_in_sec: int = 7 * 24 * 3600,
-    prefetch: dict[str, Any] | None = None,
+    prefetch: PrefetchSpec | None = None,
 ) -> None:
     """Write tasks to the Beaker queue.
 
@@ -753,13 +751,13 @@ def write_jobs(
         args_list: list of arguments fo reach task.
         expires_in_sec: how long until the queue entries should expire
         prefetch: how a worker may prefetch each task ahead of its turn (see
-            _Prefetcher), or None to always run it in one step.
+            _Prefetcher), or None to run it in one step.
     """
     with Beaker.from_env(default_workspace=DEFAULT_WORKSPACE) as beaker:
         queue = beaker.queue.get(queue_name)
 
         for args in tqdm.tqdm(args_list, desc="Writing jobs to Beaker queue"):
-            json_data: dict[str, Any] = {
+            json_data: _EntryInput = {
                 "project": rslp_project,
                 "workflow": rslp_workflow,
                 "args": args,
@@ -767,5 +765,5 @@ def write_jobs(
             if prefetch is not None:
                 json_data["prefetch"] = prefetch
             beaker.queue.create_entry_async(
-                queue, input=json_data, expires_in_sec=expires_in_sec
+                queue, input=dict(json_data), expires_in_sec=expires_in_sec
             )

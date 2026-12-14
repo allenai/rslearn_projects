@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from rslp.large_scale_embeddings import pca
+from rslp.large_scale_embeddings import pca_store as ps
 from rslp.large_scale_embeddings import zarr_store as zs
 from rslp.large_scale_embeddings.model import quantize_embeddings
 from tests.unit.large_scale_embeddings.pca_fixtures import (
@@ -44,7 +45,7 @@ def test_project_to_rgb_reserves_zero_for_nodata() -> None:
 
     assert rgb.shape == (pca.PCA_N_COMPONENTS, 4, 4)
     assert rgb.dtype == np.uint8
-    assert np.all(rgb[:, 0, 0] == zs.PCA_NODATA_VALUE)
+    assert np.all(rgb[:, 0, 0] == ps.PCA_NODATA_VALUE)
     valid = np.ones((4, 4), dtype=bool)
     valid[0, 0] = False
     # Valid pixels never collide with the reserved nodata value.
@@ -114,12 +115,12 @@ def test_artifact_validates_shapes() -> None:
 def test_downsample_rgb_ignores_nodata() -> None:
     """A block mean must not average the reserved 0 into valid pixels."""
     rgb = np.full((3, 8, 8), 200, dtype=np.uint8)
-    rgb[:, :4, :4] = zs.PCA_NODATA_VALUE
+    rgb[:, :4, :4] = ps.PCA_NODATA_VALUE
     out = pca.downsample_rgb(rgb, 2)
 
     assert out.shape == (3, 4, 4)
     # The fully-nodata quadrant stays nodata.
-    assert (out[:, :2, :2] == zs.PCA_NODATA_VALUE).all()
+    assert (out[:, :2, :2] == ps.PCA_NODATA_VALUE).all()
     # Valid areas keep their value rather than being darkened toward 0.
     assert (out[:, 2:, 2:] == 200).all()
 

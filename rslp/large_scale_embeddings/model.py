@@ -1,10 +1,8 @@
 """Model components for quantized OlmoEarth embedding inference.
 
-The quantization scheme matches the power-based int8 scheme used for AlphaEarth
-Foundations embeddings (Brown et al. 2025, section S8.1) and by
-olmoearth_pretrain.evals.embedding_transforms: values are compressed with a signed
-square root, scaled to the int8 range, and rounded. The value -128 is never produced
-by the quantizer; it is reserved as the store's nodata value.
+Quantization follows the AlphaEarth Foundations int8 scheme (Brown et al. 2025,
+section S8.1): signed square root, scaled to the int8 range, and rounded. The quantizer
+never produces -128, which is reserved as nodata.
 """
 
 import time
@@ -22,29 +20,20 @@ logger = get_logger(__name__)
 QUANTIZE_POWER = 2.0
 QUANTIZE_SCALE = 127.5
 
-# Coordinates above this saturate. AEF's unit-L2 vectors and this checkpoint's head
-# (measured std 0.23) sit below it; a head at per-coordinate std ~ 1 would not.
+# Coordinates with a larger magnitude saturate at +/-127.
 QUANTIZE_CLIP_THRESHOLD = (127.0 / QUANTIZE_SCALE) ** QUANTIZE_POWER
 
-# Reserved nodata value for the int8 output rasters. quantize_embeddings clamps to
-# [-127, 127] so it never emits this value.
 NODATA_VALUE = -128
 
 
 class NonFiniteEmbeddingError(Exception):
-    """A model output carried a non-finite coordinate.
-
-    Raised rather than masked so the queue entry is rejected and re-run. The fault
-    behind this is intermittent: every block that produced it once was clean on a
-    re-run, so a retry recovers the pixels that masking would leave as holes.
-    """
+    """A model output had a non-finite coordinate."""
 
 
 def quantize_embeddings(embeddings: torch.Tensor) -> torch.Tensor:
     """Quantize float embeddings to int8 using the power-based scheme.
 
-    The values are expected to be roughly in [-1, 1] (e.g. components of unit-norm
-    embedding vectors); values outside that range saturate at -127/127.
+    Values are expected to be roughly in [-1, 1]; values outside saturate at +/-127.
 
     Args:
         embeddings: float tensor of any shape.
@@ -70,14 +59,10 @@ def dequantize_embeddings(quantized: torch.Tensor) -> torch.Tensor:
 
 
 class QuantizedEmbeddingHead(Predictor):
-    """Head that scales and int8-quantizes a feature map.
+    """Head that int8-quantizes a feature map.
 
     Like rslearn.train.tasks.embedding.EmbeddingHead, but the output is an int8
     tensor suitable for writing to an int8 raster layer. Use with EmbeddingTask.
-
-    L2 normalization is off because it discards magnitude, which carries signal. The
-    head's own LayerNorm already leaves coordinates inside the quantizer's [-1, 1]
-    assumption, so nothing further is needed; the diagnostic below checks that.
     """
 
     def __init__(
@@ -91,12 +76,11 @@ class QuantizedEmbeddingHead(Predictor):
 
         Args:
             l2_normalize: L2-normalize each position's vector across the channel
-                dimension. Discards magnitude, which the evals score on.
+                dimension. This discards magnitude.
             epsilon: minimum norm to avoid division by zero.
-            log_every_n_batches: how often to log the round-trip diagnostic.
-            fail_on_non_finite: raise on a non-finite coordinate instead of writing
-                that pixel as nodata. Set False to finish a block with holes rather
-                than reject it, which trades those pixels for not retrying.
+            log_every_n_batches: how often to log the quantization diagnostic.
+            fail_on_non_finite: raise on a non-finite coordinate, so the block is
+                retried. If False, those pixels are written as nodata instead.
         """
         super().__init__()
         self.l2_normalize = l2_normalize
@@ -105,39 +89,26 @@ class QuantizedEmbeddingHead(Predictor):
         self.fail_on_non_finite = fail_on_non_finite
         self._batches = 0
 
-    def _log_clipping(self, features: torch.Tensor) -> None:
-        """Log the quantizer round trip, so a geometry mismatch is visible not silent.
-
-        The scheme assumes coordinates roughly in [-1, 1]; a checkpoint whose head
-        emits a different scale clips instead, which costs cosine fidelity and
-        nothing else would report it.
-        """
-        # Offset by one so the first batch always logs, for any interval.
-        if (self._batches % self.log_every_n_batches) != 0:
-            self._batches += 1
-            return
+    def _log_diagnostics(self, features: torch.Tensor) -> None:
+        """Log how much the quantizer clips and how well it round-trips."""
+        log = self._batches % self.log_every_n_batches == 0
         self._batches += 1
+        if not log:
+            return
         with torch.no_grad():
             clipped = (features.abs() > QUANTIZE_CLIP_THRESHOLD).float().mean().item()
-            std = features.std().item()
-            largest = features.abs().max().item()
-            # dim=1 is the embedding axis of the BCHW map, so this is the per-pixel
-            # round trip a consumer of the store would see.
             cos = torch.nn.functional.cosine_similarity(
                 dequantize_embeddings(quantize_embeddings(features)), features, dim=1
             )
-            cos_mean, cos_min = cos.mean().item(), cos.min().item()
-        logger.info(
-            "quantize diagnostics: coord std %.4f, max |coord| %.4f, "
-            "clipped fraction %.5f (threshold %.4f), round trip cosine "
-            "mean %.6f min %.6f",
-            std,
-            largest,
-            clipped,
-            QUANTIZE_CLIP_THRESHOLD,
-            cos_mean,
-            cos_min,
-        )
+            logger.info(
+                "quantize diagnostics: coord std %.4f, max |coord| %.4f, "
+                "clipped fraction %.5f, round trip cosine mean %.6f min %.6f",
+                features.std().item(),
+                features.abs().max().item(),
+                clipped,
+                cos.mean().item(),
+                cos.min().item(),
+            )
 
     def forward(
         self,
@@ -169,17 +140,14 @@ class QuantizedEmbeddingHead(Predictor):
             features = features / features.norm(dim=1, keepdim=True).clamp(
                 min=self.epsilon
             )
-        self._log_clipping(features)
+        self._log_diagnostics(features)
 
-        # NaN would otherwise cast to int8 0, which reads as real data.
+        # NaN casts to int8 0, which would read as real data.
         quantized = quantize_embeddings(features)
         non_finite = ~torch.isfinite(features).all(dim=1, keepdim=True)
         if non_finite.any():
             count, total = int(non_finite.sum()), non_finite.numel()
             if self.fail_on_non_finite:
-                # The entry is rejected and the supervisor re-enqueues it. The count
-                # reaches the queue in the rejection text, which is what makes the
-                # recurrence rate measurable at all.
                 raise NonFiniteEmbeddingError(
                     f"{count} of {total} pixels have non-finite embeddings"
                 )
@@ -190,27 +158,16 @@ class QuantizedEmbeddingHead(Predictor):
             )
             quantized = quantized.masked_fill(non_finite, NODATA_VALUE)
 
-        return ModelOutput(
-            outputs=quantized,
-            loss_dict={"loss": 0},
-        )
+        return ModelOutput(outputs=quantized, loss_dict={"loss": 0})
 
 
 class PredictHeartbeat(Callback):
-    """Log prediction progress periodically, so a slow job is not mistaken for a hung one.
-
-    Lightning's progress bar reaches a container log only every 20-30 minutes, so
-    silence between flushes cannot be used as a stall signal. A timestamped line at a
-    known interval can: if the interval passes with no line, the job really is stuck.
-    """
+    """Log prediction progress at a fixed interval, to tell a slow job from a hung one."""
 
     def __init__(
         self, every_n_batches: int = 50, every_n_seconds: float = 120.0
     ) -> None:
-        """Set the heartbeat interval.
-
-        Whichever bound is reached first triggers a line, since batch time varies by
-        orders of magnitude with crop size and modality count.
+        """Set the heartbeat interval; whichever bound is reached first logs a line.
 
         Args:
             every_n_batches: log at least this often in batches.
@@ -224,7 +181,7 @@ class PredictHeartbeat(Callback):
         self._last_batch = 0
 
     def on_predict_start(self, trainer: Any, pl_module: Any) -> None:
-        """Mark the start so the first line reports a real rate.
+        """Reset the clock at the start of prediction.
 
         Args:
             trainer: the Lightning trainer.

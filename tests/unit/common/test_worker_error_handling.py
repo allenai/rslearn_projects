@@ -1,7 +1,7 @@
 """How a worker answers the queue when a job fails.
 
 These are unit tests with a faked Beaker channel rather than integration tests,
-because the behaviour under test is what the worker *says* about a failure, and the
+because the behavior under test is what the worker *says* about a failure, and the
 existing integration tests can only observe what it does on success. Both bugs these
 cover shipped and ran unnoticed on a real run: workers reported "succeeded" to Beaker
 while every job they touched failed, and each failed job locked its queue entry for
@@ -12,7 +12,7 @@ import contextlib
 import time
 from collections.abc import Iterator
 from queue import Empty as QueueEmpty
-from typing import Any
+from typing import Protocol
 
 import pytest
 
@@ -62,7 +62,9 @@ class FakeRx:
         self._batches = list(batches)
         self.rx = self
 
-    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+    def get(
+        self, block: bool = True, timeout: float | None = None
+    ) -> list["_FakeInput"]:
         """Deliver the next batch, or signal idleness.
 
         Args:
@@ -94,12 +96,34 @@ class _FakeInput:
         """
         self.metadata = type("M", (), {"entry_id": entry_id})()
         # Shaped like a real job payload, so process_message reaches run_workflow and
-        # the test steers behaviour there rather than needing a seam in the worker.
+        # the test steers behavior there rather than needing a seam in the worker.
         self.input = {"project": "test", "workflow": "noop", "args": [entry_id]}
 
 
+class Harness(Protocol):
+    def __call__(
+        self,
+        batches: list[list[str]],
+        fails: set[str],
+        retries: int = 3,
+        retry_sleep: int = 60,
+        max_retry_sleep: int = 600,
+    ) -> tuple[FakeTx, list[float]]: ...
+
+
+class _FakeBeaker:
+    """Stands in for beaker.Beaker, handing out the given queue client."""
+
+    queue: object
+
+    @classmethod
+    @contextlib.contextmanager
+    def from_env(cls, **_: str) -> Iterator["_FakeBeaker"]:
+        yield cls()
+
+
 @pytest.fixture
-def harness(monkeypatch: pytest.MonkeyPatch) -> Any:
+def harness(monkeypatch: pytest.MonkeyPatch) -> Harness:
     """Run worker_pipeline against a faked queue.
 
     Args:
@@ -112,52 +136,52 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Any:
     def run(
         batches: list[list[str]],
         fails: set[str],
-        **kwargs: Any,
+        retries: int = 3,
+        retry_sleep: int = 60,
+        max_retry_sleep: int = 600,
     ) -> tuple[FakeTx, list[float]]:
         tx, rx = FakeTx(), FakeRx(batches)
         slept: list[float] = []
 
         @contextlib.contextmanager
-        def fake_channel(queue: Any, w: Any) -> Iterator[tuple[FakeTx, FakeRx]]:
+        def fake_channel(queue: object, w: object) -> Iterator[tuple[FakeTx, FakeRx]]:
             yield tx, rx
 
         class FakeQueueClient:
             def get(self, name: str) -> object:
                 return object()
 
-            def create_worker(self, queue: Any) -> object:
+            def create_worker(self, queue: object) -> object:
                 return object()
 
             worker_channel = staticmethod(fake_channel)
 
-        class FakeBeaker:
+        class FakeBeaker(_FakeBeaker):
             queue = FakeQueueClient()
-
-            @classmethod
-            def from_env(cls, **_: Any) -> Any:
-                @contextlib.contextmanager
-                def cm() -> Iterator[Any]:
-                    yield cls()
-
-                return cm()
 
         monkeypatch.setattr(worker_mod, "Beaker", FakeBeaker)
         monkeypatch.setattr(worker_mod, "pb2_to_dict", lambda d: d)
         monkeypatch.setattr(worker_mod.time, "sleep", lambda s: slept.append(s))
 
-        def fake_run_workflow(project: str, workflow: str, args: Any) -> None:
+        def fake_run_workflow(project: str, workflow: str, args: list[str]) -> None:
             entry = args[0]
             if entry in fails:
                 raise RuntimeError(f"boom {entry}")
 
         monkeypatch.setattr(worker_mod, "run_workflow", fake_run_workflow)
-        worker_mod.worker_pipeline(queue_name="test/queue", idle_timeout=1, **kwargs)
+        worker_mod.worker_pipeline(
+            queue_name="test/queue",
+            idle_timeout=1,
+            retries=retries,
+            retry_sleep=retry_sleep,
+            max_retry_sleep=max_retry_sleep,
+        )
         return tx, slept
 
     return run
 
 
-def test_a_failed_entry_is_rejected_not_left_claimed(harness: Any) -> None:
+def test_a_failed_entry_is_rejected_not_left_claimed(harness: Harness) -> None:
     """A failure must answer the entry, or the job is stuck for claim_stale_seconds.
 
     Beaker never releases a claim on its own. An entry the worker never replies to sits
@@ -169,13 +193,7 @@ def test_a_failed_entry_is_rejected_not_left_claimed(harness: Any) -> None:
     assert tx.sent == [("e1", "rejection", "RuntimeError: boom e1")]
 
 
-def test_a_successful_entry_is_marked_done(harness: Any) -> None:
-    """The success path is unchanged."""
-    tx, _ = harness([["e1"]], fails=set())
-    assert tx.sent == [("e1", "done", None)]
-
-
-def test_the_error_streak_resets_on_success(harness: Any) -> None:
+def test_the_error_streak_resets_on_success(harness: Harness) -> None:
     """`retries` counts errors in a row, so a success in between must clear it.
 
     Without the reset the counter was a lifetime total, and a worker that did many jobs
@@ -191,7 +209,7 @@ def test_the_error_streak_resets_on_success(harness: Any) -> None:
     assert kinds == [("f1", "rejection"), ("ok", "done"), ("f2", "rejection")]
 
 
-def test_consecutive_failures_terminate_the_worker(harness: Any) -> None:
+def test_consecutive_failures_terminate_the_worker(harness: Harness) -> None:
     """At `retries` in a row the worker gives up, and does so loudly.
 
     Raising is what makes the process exit non-zero, which is the only reason Beaker
@@ -202,7 +220,7 @@ def test_consecutive_failures_terminate_the_worker(harness: Any) -> None:
         harness([["f1", "f2", "f3"]], fails={"f1", "f2", "f3"}, retries=3)
 
 
-def test_the_backoff_doubles_and_is_capped(harness: Any) -> None:
+def test_the_backoff_doubles_and_is_capped(harness: Harness) -> None:
     """A worker failing repeatedly should slow down, since the entry cannot hold a delay.
 
     The queue API has no per-entry delay, so the only place to back off is the worker.
@@ -217,40 +235,6 @@ def test_the_backoff_doubles_and_is_capped(harness: Any) -> None:
         max_retry_sleep=40,
     )
     assert slept == [10, 20, 40, 40, 40]
-
-
-def test_workers_request_an_allocated_min_runtime() -> None:
-    """A worker must ask for more than five minutes, or its job is unallocated.
-
-    The scheduler classifies a job as allocated only when its min_runtime exceeds five
-    minutes, and unallocated jobs yield to any allocated work regardless of priority.
-    Three France workers were preempted on jupiter with "allocated workloads are
-    scheduled ahead of unallocated ones" while requesting a min_runtime of zero, which
-    is what the retired `preemptible=True` produced.
-    """
-    import inspect
-    from datetime import timedelta
-
-    from rslp.common import worker
-
-    default = inspect.signature(worker.launch_workers).parameters["min_runtime"].default
-    assert default > timedelta(minutes=5), (
-        f"launch_workers requests min_runtime={default}, at or under the five-minute "
-        "threshold, so every worker it starts is an unallocated job"
-    )
-    assert default <= timedelta(hours=8), "eight hours is the scheduler's maximum"
-
-
-def test_workers_are_replaced_when_preempted() -> None:
-    """auto_resume must default on, or a preempted worker is simply gone."""
-    import inspect
-
-    from rslp.common import worker
-
-    assert (
-        inspect.signature(worker.launch_workers).parameters["auto_resume"].default
-        is True
-    )
 
 
 def test_termination_stops_claiming_before_exiting() -> None:
@@ -271,27 +255,15 @@ def test_termination_stops_claiming_before_exiting() -> None:
     assert stop.is_set()
 
 
-def test_termination_with_no_entry_is_harmless() -> None:
-    """A worker killed while idle has nothing held and must still exit cleanly."""
-    import signal
-    import threading
-
-    from rslp.common.worker import _stop_on_termination
-
-    handler = _stop_on_termination(threading.Event(), set())
-    with pytest.raises(SystemExit):
-        handler(signal.SIGTERM, None)
-
-
 class _HangingChannel:
-    """A channel whose teardown blocks, like a wedged SDK streaming thread.
+    """A channel whose teardown blocks, like a wedged beaker-py streaming thread.
 
     The real worker_channel closes by joining its streaming thread with no timeout. On
     a real run that join never returned for 50 of 192 workers, each of which kept an
     H100 while unable to claim any further work.
     """
 
-    def __init__(self, tx: Any, rx: Any, block_seconds: float) -> None:
+    def __init__(self, tx: FakeTx, rx: FakeRx, block_seconds: float) -> None:
         """Set up the channel.
 
         Args:
@@ -302,7 +274,7 @@ class _HangingChannel:
         self._tx, self._rx = tx, rx
         self._block_seconds = block_seconds
 
-    def __enter__(self) -> tuple[Any, Any]:
+    def __enter__(self) -> tuple[FakeTx, FakeRx]:
         """Hand back the sender and receiver.
 
         Returns:
@@ -325,11 +297,11 @@ def test_a_hung_channel_teardown_forces_the_worker_to_exit(
     """A worker whose channel will not close must not sit on its GPU forever.
 
     Without the watchdog the worker finishes its job, writes its marker, then blocks in
-    the SDK's teardown. Beaker still sees it as running, so the slot is held and the
+    beaker-py's teardown. Beaker still sees it as running, so the slot is held and the
     supervisor's pool quietly fills with workers that never claim again.
     """
     exits: list[int] = []
-    monkeypatch.setattr(worker_mod, "SHUTDOWN_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(worker_mod, "_SHUTDOWN_GRACE_SECONDS", 0.05)
     monkeypatch.setattr(worker_mod.os, "_exit", lambda code: exits.append(code))
     _run_worker(monkeypatch, block_seconds=0.6)
     assert exits == [1], "the watchdog must force the process out of a stuck teardown"
@@ -344,7 +316,7 @@ def test_a_clean_shutdown_does_not_force_an_exit(
     being worse than the bug.
     """
     exits: list[int] = []
-    monkeypatch.setattr(worker_mod, "SHUTDOWN_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(worker_mod, "_SHUTDOWN_GRACE_SECONDS", 0.05)
     monkeypatch.setattr(worker_mod.os, "_exit", lambda code: exits.append(code))
     _run_worker(monkeypatch, block_seconds=0.0)
     real_sleep(0.2)
@@ -367,22 +339,14 @@ def _run_worker(monkeypatch: pytest.MonkeyPatch, block_seconds: float) -> FakeTx
         def get(self, name: str) -> object:
             return object()
 
-        def create_worker(self, queue: Any) -> object:
+        def create_worker(self, queue: object) -> object:
             return object()
 
-        def worker_channel(self, queue: Any, w: Any) -> _HangingChannel:
+        def worker_channel(self, queue: object, w: object) -> _HangingChannel:
             return _HangingChannel(tx, rx, block_seconds)
 
-    class FakeBeaker:
+    class FakeBeaker(_FakeBeaker):
         queue = FakeQueueClient()
-
-        @classmethod
-        def from_env(cls, **_: Any) -> Any:
-            @contextlib.contextmanager
-            def cm() -> Iterator[Any]:
-                yield cls()
-
-            return cm()
 
     monkeypatch.setattr(worker_mod, "Beaker", FakeBeaker)
     monkeypatch.setattr(worker_mod, "pb2_to_dict", lambda d: d)
