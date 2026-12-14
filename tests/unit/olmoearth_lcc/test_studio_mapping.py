@@ -7,6 +7,7 @@ import shapely
 import shapely.wkt
 
 from rslp.olmoearth_lcc.studio.mapping import (
+    annotation_geometry,
     entry_to_task_payload,
     normalize_time,
     point_to_annotation_payload,
@@ -225,6 +226,14 @@ def test_entry_with_no_points_and_no_time_range() -> None:
     payload = entry_to_task_payload(7, entry)
     assert "start_time" not in payload and "end_time" not in payload
     assert_entries_equal(FakeStudio([entry]).round_trip(7, entry), entry)
+
+
+def test_annotation_geometry_reads_geojson_and_wkt() -> None:
+    geojson = {"geometry": {"type": "Point", "coordinates": [25.65, 64.34]}}
+    wkt = {"geom_wkt": "POINT (25.65 64.34)"}
+    for record in (geojson, wkt, {**geojson, "geom_wkt": "POINT (0 0)"}):
+        geom = annotation_geometry(record)
+        assert (geom.x, geom.y) == (25.65, 64.34)
 
 
 def test_negative_points_carry_only_point_type_and_terminal_state() -> None:

@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import shapely
+import shapely.geometry
 import shapely.wkt
 from rslearn.utils.geometry import WGS84_PROJECTION, Projection, STGeometry
 
@@ -148,13 +149,24 @@ def unmapped_point_keys(point: dict[str, Any], kind: str) -> list[str]:
     return [key for key in point if key not in allowed]
 
 
+def annotation_geometry(record: dict[str, Any]) -> shapely.Geometry:
+    """Geometry of an annotation or task record.
+
+    Studio returns GeoJSON in "geometry" (since 2026-12); older responses had WKT in
+    "geom_wkt".
+    """
+    if record.get("geometry"):
+        return shapely.geometry.shape(record["geometry"])
+    return shapely.wkt.loads(record["geom_wkt"])
+
+
 def annotation_to_point(
     annotation: dict[str, Any],
     field_names: dict[str, str],
     label_names: dict[str, str],
 ) -> tuple[str, dict[str, Any]]:
     """(kind, v2 point) for one annotation record."""
-    geom = shapely.wkt.loads(annotation["geom_wkt"])
+    geom = annotation_geometry(annotation)
     point: dict[str, Any] = {"lon": geom.x, "lat": geom.y}
     fields: dict[str, str] = {}
     for value in annotation.get("metadata_values") or []:
