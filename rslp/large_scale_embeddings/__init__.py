@@ -34,14 +34,11 @@ from .render_web_pca import (
 )
 from .status_page import publish_status
 from .supervise import launch_supervisor, supervise
-from .tools import build_variants, measure
 from .write_jobs import init_store, write_jobs
 
 workflows = {
     "annotate_pca_store": annotate_pca_store,
     "batch_slice": run_batch_slice,
-    "bench_build_variants": build_variants,
-    "bench_measure": measure,
     "compose_web_pca": compose_web_shard_pipeline,
     "export_provenance": export_provenance,
     "init_pca_store": init_pca_store,
