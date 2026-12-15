@@ -340,15 +340,16 @@ enqueued in the first tier matching it on both counts, then everything else, shu
 within each tier:
 
     --aoi.priority '[
-      {"geojson_fname": "region_a.geojson"},
-      {"geojson_fname": "region_b.geojson", "years": [2024, 2025]},
+      {"geojson_fname": "data/large_scale_embeddings/areas/pastis_hulls.geojson", "years": [2019]},
       {"years": [2025]}
     ]'
 
-That runs every year of region A, then region B's two most recent, then 2025
-everywhere else, then the rest. Omitting `geojson_fname` matches anywhere and omitting `years`
-matches every year, so a tier can select on either axis alone; a tier setting neither
-is rejected, since it would match everything and strand the tiers after it.
+That runs the PASTIS tiles for 2019 (the year the benchmark covers), then 2025
+everywhere else, then the rest. `pastis_hulls.geojson` is the footprint of the four
+PASTIS Sentinel-2 tiles, and `blocks_pastis.json` next to it lists the blocks it
+covers. Omitting `geojson_fname` matches anywhere and omitting `years` matches every
+year, so a tier can select on either axis alone; a tier setting neither is rejected,
+since it would match everything and strand the tiers after it.
 
 No second queue is involved: the supervisor keeps the queue shallow, a few hundred
 entries against tens of thousands outstanding, so enqueue order is already what decides
