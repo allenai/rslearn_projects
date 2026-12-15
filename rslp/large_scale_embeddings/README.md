@@ -340,13 +340,13 @@ enqueued in the first tier matching it on both counts, then everything else, shu
 within each tier:
 
     --aoi.priority '[
-      {"geojson_fname": "conus.geojson"},
-      {"geojson_fname": "kenya.geojson", "years": [2021, 2022, 2023, 2024, 2025]},
+      {"geojson_fname": "region_a.geojson"},
+      {"geojson_fname": "region_b.geojson", "years": [2024, 2025]},
       {"years": [2025]}
     ]'
 
-That runs every year of CONUS, then Kenya's five most recent, then 2025 everywhere
-else, then the rest. Omitting `geojson_fname` matches anywhere and omitting `years`
+That runs every year of region A, then region B's two most recent, then 2025
+everywhere else, then the rest. Omitting `geojson_fname` matches anywhere and omitting `years`
 matches every year, so a tier can select on either axis alone; a tier setting neither
 is rejected, since it would match everything and strand the tiers after it.
 
