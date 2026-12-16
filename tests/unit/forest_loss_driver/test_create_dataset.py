@@ -1,5 +1,6 @@
+import dataclasses
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +18,12 @@ from rslp.forest_loss_driver.create_dataset import (
     LABEL_VERSION,
     PERU_LEGACY_LABEL_MAP,
     PROJECTS,
+    VAL_POST_WEEKS,
     StudioProject,
     assign_split,
     create_window,
     get_window_geometry,
+    get_window_specs,
     select_task,
     select_tasks,
 )
@@ -55,7 +58,6 @@ LEVELS_PROJECT = StudioProject(
     label_field="validate",
     leaf_map=hierarchy.FLAT_LABEL_LEAVES,
     legacy_map=FLAT_LABEL_MAP,
-    use_levels=True,
     required_task_status="reviewed",
     fixed_group="20260929_validation",
 )
@@ -342,21 +344,59 @@ def test_get_window_geometry_is_utm_128() -> None:
     assert bounds[1] <= center.y <= bounds[3]
 
 
+def test_get_window_specs_weekly_layout() -> None:
+    selected, _ = select_task(LEGACY_PROJECT, _task(), [_annotation()])
+    assert selected is not None
+    event = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    week = timedelta(days=7)
+
+    train = dataclasses.replace(selected, split="train")
+    (spec,) = get_window_specs(train)
+    assert spec.name == "task"
+    assert spec.time_range == (event - 7 * week, event + 8 * week)
+    assert spec.options == {}
+
+    val = dataclasses.replace(selected, split="val")
+    specs = get_window_specs(val)
+    assert [spec.name for spec in specs] == [f"task_w{k}" for k in VAL_POST_WEEKS]
+    for spec, post_weeks in zip(specs, VAL_POST_WEEKS):
+        end = event + post_weeks * week
+        assert spec.time_range == (end - 8 * week, end)
+        assert spec.options == {"post_weeks": str(post_weeks)}
+
+
+def test_select_task_uses_levels_in_any_project() -> None:
+    # Levels take precedence over label_field in projects with a flat field too.
+    selected, reason = select_task(
+        FLAT_PROJECT,
+        _task(attributes={}),
+        [_annotation(labels={"validate": "road", "level1": "natural"})],
+    )
+    assert reason == "selected"
+    assert selected is not None
+    assert selected.raw_label == "natural"
+    assert "road" not in selected.leaves
+
+
 def test_create_window_writes_label_and_updates(tmp_path: Path) -> None:
-    config_path = Path("data/forest_loss_driver/20261120_hierarchy/config.json")
+    config_path = Path("data/forest_loss_driver/20261209_weekly/config.json")
     (tmp_path / "config.json").write_bytes(config_path.read_bytes())
     dataset = Dataset(UPath(tmp_path))
 
     selected, _ = select_task(LEGACY_PROJECT, _task(), [_annotation()])
     assert selected is not None
+    selected = dataclasses.replace(selected, split="val")
+    spec = get_window_specs(selected)[0]
 
-    window, outcome = create_window(selected, dataset)
+    window, outcome = create_window(selected, spec, dataset)
     assert outcome == "created"
     assert window.group == "20250428_brazil_phase1"
-    assert window.name == "task"
+    assert window.name == "task_w1"
+    assert window.time_range == spec.time_range
+    assert window.options["post_weeks"] == "1"
     assert window.projection.crs.to_epsg() == 32718
     assert window.bounds[2] - window.bounds[0] == 128
-    assert window.options["split"] == selected.split
+    assert window.options["split"] == "val"
     assert window.options["legacy_window"] == "feat_x_1"
     assert window.is_layer_completed(LABEL_LAYER)
 
@@ -373,13 +413,13 @@ def test_create_window_writes_label_and_updates(tmp_path: Path) -> None:
 
     # Re-running with the same annotation leaves the window alone.
     reloaded = dataset.load_windows(groups=[window.group], names=[window.name])[0]
-    _, outcome = create_window(selected, dataset, existing=reloaded)
+    _, outcome = create_window(selected, spec, dataset, existing=reloaded)
     assert outcome == "existing"
 
     # A window created with an older label format gets its label rewritten.
     reloaded.options["label_version"] = LABEL_VERSION - 1
     reloaded.save()
-    _, outcome = create_window(selected, dataset, existing=reloaded)
+    _, outcome = create_window(selected, spec, dataset, existing=reloaded)
     assert outcome == "updated"
     assert reloaded.options["label_version"] == LABEL_VERSION
 
@@ -396,9 +436,12 @@ def test_create_window_writes_label_and_updates(tmp_path: Path) -> None:
         ],
     )
     assert updated is not None
-    _, outcome = create_window(updated, dataset, existing=reloaded)
+    _, outcome = create_window(
+        dataclasses.replace(updated, split="val"), spec, dataset, existing=reloaded
+    )
     assert outcome == "updated"
     features = reloaded.data.read_vector(LABEL_LAYER, vector_format)
     assert features[0].properties["new_label"] == "road"
     reloaded = dataset.load_windows(groups=[window.group], names=[window.name])[0]
     assert reloaded.options["studio_annotation_id"] == "annotation2"
+    assert reloaded.options["post_weeks"] == "1"
