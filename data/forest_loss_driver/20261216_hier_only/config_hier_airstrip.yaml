@@ -109,7 +109,7 @@ data:
       # Hierarchy-labeled events plus the legacy single-leaf airstrip labels.
       tags:
         split: train
-        subset_hier_airstrip: "yes"
+        subset_hier_airstrip: in
     val_config:
       # The val windows end 1, 2, 4, or 8 weeks after the event (option post_weeks).
       # As at inference time: the weekly images of the 8 weeks before the window end,

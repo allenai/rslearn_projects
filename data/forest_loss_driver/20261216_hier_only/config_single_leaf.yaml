@@ -109,7 +109,7 @@ data:
       # Every event whose label is a single leaf (hierarchy or legacy).
       tags:
         split: train
-        label_single: "yes"
+        label_single: single
     val_config:
       # The val windows end 1, 2, 4, or 8 weeks after the event (option post_weeks).
       # As at inference time: the weekly images of the 8 weeks before the window end,

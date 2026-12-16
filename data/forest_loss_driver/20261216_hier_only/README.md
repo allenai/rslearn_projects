@@ -8,14 +8,17 @@ natural_other) hurt the specific categories.
 The subsets are selected with window options added to each window's metadata.json:
 
 - `label_source`: `hierarchy` if the label has level1/2/3 from Studio, else `legacy`.
-- `label_single`: `yes` if `leaf_labels` has exactly one leaf.
-- `subset_hier_airstrip`: `yes` if hierarchy-labeled, or a legacy single-leaf airstrip
-  label (the hierarchy projects have very few airstrips).
+- `label_single`: `single` if `leaf_labels` has exactly one leaf, else `multi`.
+- `subset_hier_airstrip`: `in` if hierarchy-labeled, or a legacy single-leaf airstrip
+  label (the hierarchy projects have very few airstrips), else `out`.
+
+The values avoid `yes`/`no`, which the config parser turns into booleans that never
+match a window option.
 
 Configs (identical to `20261209_weekly/config.yaml` except for the tags and names):
 
-- `config_hier_airstrip.yaml`: train on `subset_hier_airstrip: "yes"` (1,392 events).
-- `config_single_leaf.yaml`: train on `label_single: "yes"` (3,985 events).
+- `config_hier_airstrip.yaml`: train on `subset_hier_airstrip: in` (1,392 events).
+- `config_single_leaf.yaml`: train on `label_single: single` (3,985 events).
 
 Both validate (and select the checkpoint) on the 308 hierarchy-labeled val events
 (`label_source: hierarchy`, 1,232 windows). `predict_config` keeps all 2,808 val windows
