@@ -33,7 +33,6 @@ from beaker import (
     BeakerTaskResources,
 )
 from beaker.utils import pb2_to_dict
-from upath import UPath
 
 from rslp.log_utils import get_logger
 from rslp.main import run_workflow
@@ -65,14 +64,6 @@ _REJECTION_CHARS = 500
 # beaker-py closes the channel by joining its streaming thread with no timeout, and that
 # thread can get stuck, leaving a worker that holds its GPU but never claims again.
 _SHUTDOWN_GRACE_SECONDS = 120
-
-# Environment variable carrying a worker's own experiment name, set at launch, so the
-# worker can tell whether the drain list names it.
-_WORKER_NAME_ENV_VAR = "RSLP_WORKER_NAME"
-
-# Ignore a drain list older than this. Its publisher rewrites it regularly, so a stale
-# one means nothing is maintaining it, and it would otherwise retire every worker.
-_DRAIN_STALE_SECONDS = 1800
 
 # Backoff between reopening a closed entry stream, and its ceiling.
 _RECONNECT_BACKOFF_SECONDS = 2
@@ -150,38 +141,6 @@ def _force_exit_after(seconds: float) -> threading.Timer:
     timer.daemon = True
     timer.start()
     return timer
-
-
-def _should_drain(drain_path: str, worker_name: str | None) -> bool:
-    """Whether the drain list names this worker, asking it to retire.
-
-    The list is JSON, {"written": <unix time>, "workers": [<names>]}. It is checked
-    between entries, the only point a worker can stop without losing work. Never
-    raises: a worker that cannot read the list keeps working.
-
-    Args:
-        drain_path: the drain list's path.
-        worker_name: this worker's experiment name, or None if it was not told.
-
-    Returns:
-        whether this worker should exit.
-    """
-    if worker_name is None:
-        return False
-    try:
-        upath = UPath(drain_path)
-        if not upath.exists():
-            return False
-        with upath.open() as f:
-            published = json.load(f)
-        age = time.time() - float(published["written"])
-        if age > _DRAIN_STALE_SECONDS:
-            logger.warning("ignoring drain list written %.0fs ago", age)
-            return False
-        return worker_name in published["workers"]
-    except Exception:
-        logger.exception("could not read drain list at %s; continuing", drain_path)
-        return False
 
 
 def _empty_dir(path: str) -> None:
@@ -384,7 +343,6 @@ class _QueueWorker:
         idle_timeout: float,
         flush_messages: bool,
         worker_args: list[str],
-        drain_path: str | None,
         scratch_root: str,
     ) -> None:
         """Set up the worker; see worker_pipeline for the arguments."""
@@ -394,9 +352,7 @@ class _QueueWorker:
         self.idle_timeout = idle_timeout
         self.flush_messages = flush_messages
         self.worker_args = worker_args
-        self.drain_path = drain_path
         self.scratch_root = scratch_root
-        self.worker_name = os.environ.get(_WORKER_NAME_ENV_VAR)
         self.on_main_thread = threading.current_thread() is threading.main_thread()
         # Ids of the entries this worker holds, shared with the prefetch thread.
         self.in_flight: set[str] = set()
@@ -406,7 +362,7 @@ class _QueueWorker:
     def run(
         self, beaker: Beaker, queue: BeakerQueue, worker: BeakerQueueWorker
     ) -> None:
-        """Process entries until idle, drained, or failing, reconnecting as needed."""
+        """Process entries until idle or failing, reconnecting as needed."""
         reconnects = 0
         while self._run_channel(beaker, queue, worker):
             reconnects += 1
@@ -480,13 +436,6 @@ class _QueueWorker:
             whether the loop ended because the server closed the channel.
         """
         while True:
-            # Before taking the next entry, the only point the worker can stop
-            # without losing work.
-            if self.drain_path is not None and _should_drain(
-                self.drain_path, self.worker_name
-            ):
-                logger.info("worker %s is on the drain list; exiting", self.worker_name)
-                return False
             claimed = self._next_ready(prefetcher)
             if claimed is None:
                 return prefetcher.channel_closed.is_set()
@@ -570,7 +519,6 @@ def worker_pipeline(
     idle_timeout: float = 10,
     flush_messages: bool = False,
     worker_args: list[str] | None = None,
-    drain_path: str | None = None,
 ) -> None:
     """Start a worker to run jobs from a Beaker queue.
 
@@ -594,8 +542,6 @@ def worker_pipeline(
             requested workflows. This is to just delete all the messages in a topic.
         worker_args: args appended to every entry this worker runs, overriding the
             entry's own, e.g. a smaller --window_size on GPUs with less memory.
-        drain_path: a drain list (see _should_drain) checked between entries, so the
-            worker can be retired without interrupting a job, or None.
     """
     with Beaker.from_env(default_workspace=DEFAULT_WORKSPACE) as beaker:
         queue = beaker.queue.get(queue_name)
@@ -609,7 +555,6 @@ def worker_pipeline(
             idle_timeout=idle_timeout,
             flush_messages=flush_messages,
             worker_args=worker_args or [],
-            drain_path=drain_path,
             scratch_root=tempfile.mkdtemp(prefix="rslp-prefetch-"),
         )
         previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -636,8 +581,6 @@ def launch_workers(
     gcp_credentials_secret: str | None = None,
     worker_args: list[str] | None = None,
     idle_timeout: int | None = None,
-    drain_path: str | None = None,
-    name_prefix: str = "worker",
     auto_resume: bool | None = None,
 ) -> None:
     """Start workers for the prediction jobs.
@@ -664,10 +607,6 @@ def launch_workers(
             worker_pipeline).
         idle_timeout: seconds a worker waits for new work before exiting, or None for
             the worker's default.
-        drain_path: the drain list each worker checks between entries (see
-            worker_pipeline), or None.
-        name_prefix: prefix for each worker's experiment name, which is also the name
-            the drain list uses.
         auto_resume: whether Beaker replaces a preempted worker, or None for Beaker's
             default.
     """
@@ -685,10 +624,8 @@ def launch_workers(
     ]
     with Beaker.from_env(default_workspace=DEFAULT_WORKSPACE) as beaker:
         for _ in tqdm.tqdm(range(num_workers)):
-            worker_name = f"{name_prefix}_{str(uuid.uuid4())[0:8]}"
             env_vars = get_base_env_vars(use_weka_prefix=False)
             env_vars += extra_beaker_env_vars
-            env_vars.append(BeakerEnvVar(name=_WORKER_NAME_ENV_VAR, value=worker_name))
 
             datasets = [
                 create_gcp_credentials_mount(gcp_credentials_secret)
@@ -718,7 +655,6 @@ def launch_workers(
                         if idle_timeout is not None
                         else []
                     ),
-                    *(["--drain_path", drain_path] if drain_path else []),
                 ],
                 constraints=BeakerConstraints(
                     cluster=cluster,
@@ -731,7 +667,8 @@ def launch_workers(
                     gpu_count=gpus, shared_memory=shared_memory
                 ),
             )
-            beaker.experiment.create(name=worker_name, spec=spec)
+            unique_id = str(uuid.uuid4())[0:8]
+            beaker.experiment.create(name=f"worker_{unique_id}", spec=spec)
 
 
 def write_jobs(
