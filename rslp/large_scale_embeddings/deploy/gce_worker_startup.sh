@@ -5,10 +5,11 @@
 # raised fd limit and log shipping. On a bare VM each is ours, and each was found by a
 # run failing without it, so none are optional.
 #
-# Every setting below is overridable per instance:
+# Every setting below is an instance metadata attribute. embed-queue and
+# embed-secret-beaker-token are required; the rest have defaults:
 #   gcloud compute instances create ... \
 #     --metadata-from-file=startup-script=startup.sh \
-#     --metadata=embed-image-tag=rc-20261001b,embed-queue=patrickj/conus-2024
+#     --metadata=embed-queue=user/my-queue,embed-secret-beaker-token=my-beaker-token
 set -uo pipefail
 exec > >(logger -t embedworker -s) 2>&1
 
@@ -18,6 +19,13 @@ meta() {
 }
 # Metadata value, or the given default when the attribute is absent.
 attr() { meta "instance/attributes/$1" || printf '%s' "$2"; }
+# Metadata value, exiting when the attribute is absent.
+required() {
+  meta "instance/attributes/$1" || {
+    echo "missing required metadata attribute $1" >&2
+    exit 1
+  }
+}
 
 # Defaults to the VM's own project, so the script carries no project id.
 PROJECT="$(attr embed-project "$(meta project/project-id)")"
@@ -29,13 +37,13 @@ CKPT_GCS="$(attr embed-checkpoint-gcs gs://ai2-helios-us-central1/checkpoints/v1
 # Queue entries carry this path, baked in by the supervisor at enqueue time, so the
 # checkpoint has to land here rather than somewhere tidier.
 CKPT_DIR="$(attr embed-checkpoint-dir /weka/dfive-default/gabrielt/helios/v1_3_release_v2)"
-QUEUE="$(attr embed-queue patrickj/global-2025-v2)"
+QUEUE="$(required embed-queue)" || exit 1
 DATASETS_API_URL="$(attr embed-datasets-api-url https://datasets.olmoearth.allenai.org)"
 SECRET_PROJECT="$(attr embed-secret-project "$PROJECT")"
 SEC_DATASETS="$(attr embed-secret-datasets-token olmoearth-datasets-api-token)"
 SEC_AWS_KEY="$(attr embed-secret-aws-key-id aws-access-key-id)"
 SEC_AWS_SECRET="$(attr embed-secret-aws-secret aws-secret-access-key)"
-SEC_BEAKER="$(attr embed-secret-beaker-token patrickj-beaker-token)"
+SEC_BEAKER="$(required embed-secret-beaker-token)" || exit 1
 # The embeddings-writer service account key, the same one Beaker jobs mount, so every
 # writer to the store is one identity. The VM's own account only reads secrets and
 # pulls the image.
@@ -121,7 +129,6 @@ DATASETS_API_TOKEN=$(sec "$SEC_DATASETS")
 AWS_ACCESS_KEY_ID=$(sec "$SEC_AWS_KEY")
 AWS_SECRET_ACCESS_KEY=$(sec "$SEC_AWS_SECRET")
 BEAKER_TOKEN=$(sec "$SEC_BEAKER")
-RSLP_WORKER_NAME=gce_$(hostname)
 GOOGLE_APPLICATION_CREDENTIALS=/etc/credentials/gcp_credentials.json
 ENV
 if [ -n "$EXTRA_ENV" ]; then

@@ -8,6 +8,7 @@ cover the validation and the enumeration branch without touching Beaker.
 import importlib
 import pathlib
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -177,23 +178,29 @@ class _FakeUserApi:
 
 
 class _FakeExperiment:
-    def __init__(self, name: str) -> None:
-        self.name = name
+    def __init__(self, queue_name: str) -> None:
+        self.name = "worker_abc"
+        spec = SimpleNamespace(
+            arguments=["common", "worker", "--queue_name", queue_name]
+        )
+        # An allocated worker: any min_runtime but the backfill one.
+        details = SimpleNamespace(min_runtime=SimpleNamespace(seconds=7200))
+        self.tasks = [SimpleNamespace(container_spec=spec, system_details=details)]
 
 
 class _FakeWorkload:
-    def __init__(self, name: str) -> None:
-        self.experiment = _FakeExperiment(name)
+    def __init__(self, queue_name: str) -> None:
+        self.experiment = _FakeExperiment(queue_name)
 
 
 class _FakeWorkloadApi:
     """Stands in for the workload listing the worker count is derived from."""
 
-    def __init__(self, names: list[str] | None = None) -> None:
-        self.names = names or []
+    def __init__(self, queue_names: list[str] | None = None) -> None:
+        self.queue_names = queue_names or []
 
     def list(self, **kwargs: object) -> list:
-        return [_FakeWorkload(name) for name in self.names]
+        return [_FakeWorkload(queue_name) for queue_name in self.queue_names]
 
 
 class _FakeBeaker:
@@ -218,14 +225,11 @@ def _install_cycle_fakes(
 ) -> dict[str, object]:
     """Stub out Beaker and the enqueue/launch calls, returning what they recorded.
 
-    `existing_workers` seeds that many non-finalized worker experiments named for the
-    test's queue, which is what the cycle counts against its target.
+    `existing_workers` seeds that many non-finalized workers for the test's queue,
+    which is what the cycle counts against its target.
     """
     recorded: dict[str, object] = {}
-    prefix = sup.worker_name_prefix("user/queue")
-    _FakeBeaker.workload = _FakeWorkloadApi(
-        [f"{prefix}_{i:08x}" for i in range(existing_workers)]
-    )
+    _FakeBeaker.workload = _FakeWorkloadApi(["user/queue"] * existing_workers)
     monkeypatch.setattr(sup, "Beaker", _FakeBeaker)
 
     def fake_write_jobs(
@@ -242,7 +246,7 @@ def _install_cycle_fakes(
     def fake_launch_workers(**kwargs: object) -> None:
         recorded["launched"] = kwargs.get("num_workers")
         recorded["gpus"] = kwargs.get("gpus")
-        recorded["name_prefix"] = kwargs.get("name_prefix")
+        recorded["queue_name"] = kwargs.get("queue_name")
 
     monkeypatch.setattr("rslp.common.worker.write_jobs", fake_write_jobs)
     monkeypatch.setattr("rslp.common.worker.launch_workers", fake_launch_workers)
@@ -408,31 +412,28 @@ def test_a_full_pool_launches_none(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_another_runs_workers_do_not_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only workers named for this run's queue count toward its target.
+    """Only workers for this run's queue count toward its target.
 
-    Worker experiments used to be named `worker_<random>` with nothing tying them to a
-    queue, so a supervisor could not tell its own workers from another run's. The name
-    prefix is what makes the count attributable.
+    Worker experiments are named `worker_<random>`, so a supervisor tells its own
+    workers from another run's by the queue in their command.
     """
     _stub_render_jobs(monkeypatch, 50)
     enqueued = _install_cycle_fakes(monkeypatch)
-    _FakeBeaker.workload = _FakeWorkloadApi(
-        [f"{sup.worker_name_prefix('user/other-queue')}_{i:08x}" for i in range(8)]
-    )
+    _FakeBeaker.workload = _FakeWorkloadApi(["user/other-queue"] * 8)
     result = _Result()
     sup._run_cycle(_render_cycle_config(num_workers=8), result, _Result())
 
     assert enqueued["launched"] == 8
 
 
-def test_workers_are_named_for_their_queue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The launch must use the same prefix the count looks for, or nothing matches."""
+def test_workers_launch_on_the_run_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The launch must use the same queue the count looks for, or nothing matches."""
     _stub_render_jobs(monkeypatch, 50)
     enqueued = _install_cycle_fakes(monkeypatch)
     result = _Result()
     sup._run_cycle(_render_cycle_config(num_workers=8), result, _Result())
 
-    assert enqueued["name_prefix"] == sup.worker_name_prefix("user/queue")
+    assert enqueued["queue_name"] == "user/queue"
 
 
 def test_the_cycle_reports_what_it_launched(

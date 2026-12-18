@@ -172,12 +172,6 @@ RUNNING_WORKLOAD_STATUSES = frozenset({4, 5, 6})  # running, stopping, uploading
 PENDING_WORKLOAD_STATUSES = frozenset({1, 2, 3, 10})  # submitted, queued, initializing,
 # ready_to_start
 
-# Workload state of a worker that is up and claiming jobs, and so can be asked to
-# retire. Narrower than RUNNING_WORKLOAD_STATUSES on purpose: a worker that is already
-# stopping or uploading is on its way out and naming it in the drain list would shed
-# capacity that is about to come back anyway.
-DRAINABLE_WORKLOAD_STATUSES = frozenset({4})  # running
-
 # How long a queue worker's heartbeat is trusted before it is presumed dead.
 #
 # A worker registers with the queue at start and the Beaker SDK refreshes the
@@ -837,16 +831,29 @@ def _require_basis(artifact_path: str) -> None:
         )
 
 
-def worker_name_prefix(queue_name: str) -> str:
-    """Experiment-name prefix identifying the workers of one run.
+def is_queue_worker(workload: Any, queue_name: str) -> bool:
+    """Whether a workload is a queue worker for one run's queue.
+
+    Matched on the worker command's --queue_name argument, since every worker
+    experiment is named worker_<id> whatever its queue.
 
     Args:
+        workload: a Beaker workload from a workload listing.
         queue_name: the Beaker queue name, e.g. "user/my-queue".
 
     Returns:
-        the prefix to name this run's worker experiments with.
+        whether the workload runs `common worker --queue_name <queue_name>`.
     """
-    return "worker_" + queue_name.replace("/", "-")
+    tasks = workload.experiment.tasks
+    if not tasks:
+        return False
+    args = list(tasks[0].container_spec.arguments)
+    if args[:2] != ["common", "worker"]:
+        return False
+    return any(
+        flag == "--queue_name" and value == queue_name
+        for flag, value in zip(args, args[1:])
+    )
 
 
 def _allocated_slots_in_use(
@@ -1002,7 +1009,7 @@ def _cluster_free_slots(beaker: Any, worker: "WorkerConfig") -> int:
 def _count_allocated(
     beaker: Any,
     workspace: Any,
-    name_prefix: str,
+    queue_name: str,
 ) -> tuple[int, int]:
     """This run's allocated workers, as (live, running).
 
@@ -1015,7 +1022,7 @@ def _count_allocated(
     Args:
         beaker: an open Beaker client.
         workspace: the workspace to search.
-        name_prefix: the prefix from `worker_name_prefix`.
+        queue_name: the Beaker queue the run's workers claim from.
 
     Returns:
         (allocated workers starting or running, allocated workers running).
@@ -1029,8 +1036,7 @@ def _count_allocated(
         limit=WORKER_LIST_LIMIT,
         sort_order=BeakerSortOrder.descending,
     ):
-        name = getattr(getattr(workload, "experiment", None), "name", "")
-        if not name.startswith(name_prefix):
+        if not is_queue_worker(workload, queue_name):
             continue
         tasks = list(getattr(workload.experiment, "tasks", None) or [])
         if not tasks:
@@ -1061,11 +1067,9 @@ def _backfill_target(
 
     The pool's own *running* backfill workers are added back before the fraction is
     applied. They sit on the very slots being counted, so without this the reading falls
-    by exactly what was placed, the target collapses to zero, the surplus drain retires
-    them, the slots free up and the whole thing repeats -- a launch-and-kill loop that
-    costs a block every time round. Adding them back makes the steady state a fixed
-    point: once the idle slots are taken, the target equals the pool already holding
-    them and nothing moves.
+    by exactly what was placed and the target collapses toward zero. Adding them back
+    makes the steady state a fixed point: once the idle slots are taken, the target
+    equals the pool already holding them and nothing moves.
 
     Only running workers count. One that is still queued holds no slot, so counting it
     would add capacity the pool does not have to a reading that has not fallen, and the
@@ -1073,8 +1077,8 @@ def _backfill_target(
     of jobs that can never be placed, queued ahead of this run's other work.
 
     Holds the pool where it is when the reading fails, rather than reporting zero.
-    Zero reads as "give it all back" to the surplus drain, so a momentary Beaker hiccup
-    would retire every backfill worker mid-block.
+    Zero reads as "give it all back", so a momentary Beaker hiccup would cancel every
+    queued backfill worker.
 
     Args:
         beaker: an open Beaker client.
@@ -1116,51 +1120,6 @@ def _backfill_target(
     return target
 
 
-def _drain_path(store_path: str, queue_name: str) -> str:
-    """Where the drain list for one run lives.
-
-    Beside the store, never inside it. Everything under a `.zarr` prefix belongs to
-    that store's key space: a stray file there shows up in store listings and rides
-    along in any copy of the store. The drain list is run bookkeeping, so it sits next
-    to the store alongside the `completed_*` marker directories.
-
-    Keyed by queue rather than by store: several runs share one store, and each has to
-    retire its own workers.
-
-    Args:
-        store_path: the run's GeoZarr store, e.g. ".../run/embeddings.zarr".
-        queue_name: the Beaker queue name, e.g. "user/my-queue".
-
-    Returns:
-        the path to publish the drain list at.
-    """
-    slug = queue_name.replace("/", "-")
-    return str(UPath(store_path.rstrip("/")).parent / "worker_drain" / f"{slug}.json")
-
-
-def _publish_drain_list(drain_path: str, worker_names: list[str]) -> None:
-    """Publish the workers that should retire once their current job is done.
-
-    Written every cycle, including empty, because the list is what workers read to
-    decide whether to stop. Leaving a stale non-empty list in place would keep retiring
-    workers after the surplus was gone.
-
-    Args:
-        drain_path: where to publish.
-        worker_names: experiment names of the workers to retire.
-    """
-    upath = UPath(drain_path)
-    upath.parent.mkdir(parents=True, exist_ok=True)
-    with upath.open("w") as f:
-        json.dump({"written": time.time(), "workers": worker_names}, f)
-
-
-# Most of the running pool asked to retire in one cycle for being on an older image.
-# Draining all at once would empty a burst of allocated slots that colleagues could take
-# before the replacements land; a quarter per cycle turns the pool over within a few.
-OUTDATED_DRAIN_FRACTION = 0.25
-
-
 def _image_id(beaker: Any, image_name: str) -> str | None:
     """The id of a Beaker image by name, or None if it cannot be looked up.
 
@@ -1186,45 +1145,29 @@ def _worker_image_id(workload: Any) -> str | None:
 def _release_surplus_workers(
     beaker: Any,
     workspace: Any,
-    name_prefix: str,
+    queue_name: str,
     surplus: int,
-    drain_path: str | None = None,
     current_image_id: str | None = None,
 ) -> int:
     """Give capacity back when the pool is over its target.
 
-    Two stages, because workers differ in what stopping them costs. A worker that has
-    not started holds nothing, so cancelling it is free and instant; that is the first
-    stage, and it targets exactly the case that matters most, a burst of queued
-    launches that would otherwise land later and overshoot all at once.
-
-    A running worker owns a claimed job and there is no intra-job checkpointing, so
-    cancelling one throws away up to a whole job. Instead the rest of the surplus is
-    published to a drain list, and each named worker stops itself after its current job
-    and before claiming the next. That costs no work and hands the GPU back within one
-    job, which is what keeps the pool responsive to demand from colleagues rather than
-    only when our own queue empties.
-
-    The idle timeout is not a fallback for this. It only fires when no work is
-    available, and the queue is kept topped up to `target_pending` all run, so a
-    surplus worker mid-run never sees an empty queue and would hold its slot
-    indefinitely.
+    Only workers that have not started are cancelled. A worker that has not started
+    holds nothing, so cancelling it is free and instant, and it targets the case that
+    matters most, a burst of queued launches that would otherwise land later and
+    overshoot all at once. A running worker owns a claimed job and there is no
+    intra-job checkpointing, so it is left to finish.
 
     Args:
         beaker: an open Beaker client.
         workspace: the workspace to search.
-        name_prefix: the prefix from `worker_name_prefix`.
-        surplus: how many workers over target the pool is; may be zero, which still
-            republishes an empty drain list.
-        drain_path: where to publish the drain list, or None to only cancel.
-        current_image_id: the Beaker image new workers launch with. Workers on any
-            other image are replaced: queued ones are cancelled, since they hold
-            nothing, and running ones are drained, at most OUTDATED_DRAIN_FRACTION of
-            the running pool per cycle. None replaces nothing.
+        queue_name: the Beaker queue the run's workers claim from.
+        surplus: how many workers over target the pool is; may be zero.
+        current_image_id: the Beaker image new workers launch with. Queued workers on
+            any other image are cancelled, since they hold nothing, and relaunched on
+            the current image. None replaces nothing.
 
     Returns:
-        the number of workers cancelled, which is the capacity freed immediately.
-        Drained workers are not counted: they are still working.
+        the number of workers cancelled.
     """
     surplus = max(0, surplus)
     workers = [
@@ -1237,17 +1180,11 @@ def _release_surplus_workers(
             limit=WORKER_LIST_LIMIT,
             sort_order=BeakerSortOrder.descending,
         )
-        if getattr(getattr(workload, "experiment", None), "name", "").startswith(
-            name_prefix
-        )
+        if is_queue_worker(workload, queue_name)
     ]
 
-    # Newest first. For the cancel stage that is the least likely to be moments away
-    # from starting and the most likely to be the tail of a launch burst that has not
-    # landed yet. For the drain stage the order is close to arbitrary, since when a
-    # workload was created says nothing about how far into its current job a worker is:
-    # it has run many jobs by then. Newest first is kept so that the most recently
-    # added capacity is the first given back.
+    # Newest first: the least likely to be moments away from starting and the most
+    # likely to be the tail of a launch burst that has not landed yet.
     def _created(workload: Any) -> int:
         experiment = getattr(workload, "experiment", None)
         created = getattr(experiment, "created", None)
@@ -1256,9 +1193,6 @@ def _release_surplus_workers(
     workers.sort(key=_created, reverse=True)
     waiting = [
         w for w in workers if getattr(w, "status", None) in PENDING_WORKLOAD_STATUSES
-    ]
-    running = [
-        w for w in workers if getattr(w, "status", None) in DRAINABLE_WORKLOAD_STATUSES
     ]
 
     def outdated(workload: Any) -> bool:
@@ -1291,42 +1225,13 @@ def _release_surplus_workers(
             # again. Launching is already capped by the target, so nothing compounds.
             logger.exception("could not cancel %d surplus worker(s)", len(doomed))
 
-    if drain_path is None:
-        return cancelled
-
-    draining = [w.experiment.name for w in running[: max(0, surplus - cancelled)]]
-    # Then running workers on an older image, a share of the pool at a time.
-    stale_running = [
-        w.experiment.name
-        for w in running
-        if outdated(w) and w.experiment.name not in draining
-    ]
-    stale_quota = max(1, int(len(running) * OUTDATED_DRAIN_FRACTION))
-    draining += stale_running[:stale_quota]
-    try:
-        _publish_drain_list(drain_path, draining)
-    except Exception:
-        # The pool stays over target for a cycle; nothing is lost and the next cycle
-        # republishes.
-        logger.exception("could not publish the drain list to %s", drain_path)
-        return cancelled
-    if draining:
-        logger.info(
-            "asked %d running worker(s) to retire after their current job "
-            "(%d over target, %d cancelled while queued, %d on an older image of %d)",
-            len(draining),
-            surplus,
-            cancelled,
-            min(len(stale_running), stale_quota),
-            len(stale_running),
-        )
     return cancelled
 
 
 def _count_worker_split(
     beaker: Any,
     workspace: Any,
-    name_prefix: str,
+    queue_name: str,
     queue: Any = None,
     now: float | None = None,
 ) -> tuple[int, int]:
@@ -1356,7 +1261,7 @@ def _count_worker_split(
     Args:
         beaker: an open Beaker client.
         workspace: the workspace to search.
-        name_prefix: the prefix from `worker_name_prefix`.
+        queue_name: the Beaker queue the run's workers claim from.
         queue: the queue whose worker registrations to read. Without it this falls back
             to counting unfinalized workloads, which is the old behaviour.
         now: current unix time, passed in so this stays testable.
@@ -1374,9 +1279,7 @@ def _count_worker_split(
             limit=WORKER_LIST_LIMIT,
             sort_order=BeakerSortOrder.descending,
         )
-        if getattr(getattr(workload, "experiment", None), "name", "").startswith(
-            name_prefix
-        )
+        if is_queue_worker(workload, queue_name)
     ]
     if queue is None:
         # No queue, so no heartbeats to tell running from starting. Report them all as
@@ -1617,7 +1520,7 @@ def _priority_name(details: Any) -> str:
 def _reap_unplaceable_overflow(
     beaker: Any,
     workspace: Any,
-    name_prefix: str,
+    queue_name: str,
     priority: str,
     shortfall: int,
     stale_seconds: int,
@@ -1641,7 +1544,7 @@ def _reap_unplaceable_overflow(
     Args:
         beaker: an open Beaker client.
         workspace: the workspace to search.
-        name_prefix: the prefix from `worker_name_prefix`.
+        queue_name: the Beaker queue the run's workers claim from.
         priority: the Beaker priority name that counts as reserved.
         shortfall: how many urgent workers the reserve is missing; zero disables.
         stale_seconds: only cancel workers queued at least this long, so one that is
@@ -1665,7 +1568,7 @@ def _reap_unplaceable_overflow(
         sort_order=BeakerSortOrder.descending,
     ):
         experiment = getattr(workload, "experiment", None)
-        if not getattr(experiment, "name", "").startswith(name_prefix):
+        if not is_queue_worker(workload, queue_name):
             continue
         tasks = getattr(experiment, "tasks", None)
         if not tasks:
@@ -1707,7 +1610,7 @@ def _reap_unplaceable_overflow(
 def _count_urgent_allocated(
     beaker: Any,
     workspace: Any,
-    name_prefix: str,
+    queue_name: str,
     priority: str,
 ) -> int:
     """How many of this run's allocated workers already hold `priority`.
@@ -1721,7 +1624,7 @@ def _count_urgent_allocated(
     Args:
         beaker: an open Beaker client.
         workspace: the workspace to search.
-        name_prefix: the prefix from `worker_name_prefix`.
+        queue_name: the Beaker queue the run's workers claim from.
         priority: the Beaker priority name that counts as reserved.
 
     Returns:
@@ -1737,8 +1640,7 @@ def _count_urgent_allocated(
         limit=WORKER_LIST_LIMIT,
         sort_order=BeakerSortOrder.descending,
     ):
-        name = getattr(getattr(workload, "experiment", None), "name", "")
-        if not name.startswith(name_prefix):
+        if not is_queue_worker(workload, queue_name):
             continue
         tasks = list(getattr(workload.experiment, "tasks", []))
         if not tasks:
@@ -1756,7 +1658,7 @@ def _count_urgent_allocated(
 def _count_running_tiers(
     beaker: Any,
     workspace: Any,
-    name_prefix: str,
+    queue_name: str,
     priority: str,
 ) -> dict[str, list[int]]:
     """This run's running Beaker workers by cluster, split the way the page reports them.
@@ -1767,7 +1669,7 @@ def _count_running_tiers(
     Args:
         beaker: an open Beaker client.
         workspace: the workspace to search.
-        name_prefix: the prefix from `worker_name_prefix`.
+        queue_name: the Beaker queue the run's workers claim from.
         priority: the Beaker priority name of the allocated reserve.
 
     Returns:
@@ -1786,8 +1688,7 @@ def _count_running_tiers(
         limit=WORKER_LIST_LIMIT,
         sort_order=BeakerSortOrder.descending,
     ):
-        name = getattr(getattr(workload, "experiment", None), "name", "")
-        if not name.startswith(name_prefix):
+        if not is_queue_worker(workload, queue_name):
             continue
         if getattr(workload, "status", None) not in RUNNING_WORKLOAD_STATUSES:
             continue
@@ -1816,7 +1717,11 @@ def _count_running_tiers(
         except Exception:
             # The breakdown is for display only; a lookup that fails files the worker
             # under "unknown" rather than failing the cycle.
-            logger.debug("could not find the cluster for %s", name, exc_info=True)
+            logger.debug(
+                "could not find the cluster for %s",
+                workload.experiment.name,
+                exc_info=True,
+            )
         counts = by_cluster.setdefault(label, [0, 0, 0])
         details = tasks[0].system_details
         if _is_unallocated(details):
@@ -1978,13 +1883,6 @@ def _run_cycle(
             only when the page is on.
     """
     queue_name = config.queue_name
-    # Only meaningful when the pool is sized to the cluster: a static pool has no
-    # surplus to retire, and without a publisher the list would never be cleared.
-    drain_path = (
-        _drain_path(config.store_path, queue_name)
-        if config.worker.capacity_fraction is not None
-        else None
-    )
 
     with Beaker.from_env(default_workspace=DEFAULT_WORKSPACE) as beaker:
         queue = beaker.queue.get(queue_name)
@@ -2007,7 +1905,7 @@ def _run_cycle(
         starting, running = _count_worker_split(
             beaker,
             workspace,
-            worker_name_prefix(queue_name),
+            queue_name,
             queue=queue,
             now=now,
         )
@@ -2018,7 +1916,7 @@ def _run_cycle(
                     "clusters": _count_running_tiers(
                         beaker,
                         workspace,
-                        worker_name_prefix(queue_name),
+                        queue_name,
                         config.worker.priority,
                     ),
                     # Every registration, Beaker or not, so the page can report the
@@ -2034,13 +1932,13 @@ def _run_cycle(
             held = _count_urgent_allocated(
                 beaker,
                 workspace,
-                worker_name_prefix(queue_name),
+                queue_name,
                 config.worker.priority,
             )
             live -= _reap_unplaceable_overflow(
                 beaker,
                 workspace,
-                worker_name_prefix(queue_name),
+                queue_name,
                 config.worker.priority,
                 config.worker.urgent_workers - held,
                 config.worker.overflow_stale_seconds,
@@ -2049,7 +1947,7 @@ def _run_cycle(
         # live count and a Beaker client. Static runs get config.worker.num_workers.
         allocated_target = _capacity_target(beaker, config.worker, live)
         allocated_live, allocated_running = _count_allocated(
-            beaker, workspace, worker_name_prefix(queue_name)
+            beaker, workspace, queue_name
         )
         # Backfill rides on top of the allocation rather than replacing part of it, so
         # the run keeps every slot it is entitled to and adds whatever the cluster is
@@ -2064,15 +1962,14 @@ def _run_cycle(
         # over target routinely, because a worker that has exited stays unfinalized for
         # a while, and cancelling on that would fight its own bookkeeping.
         #
-        # Runs every cycle rather than only when over target, because the drain list
-        # has to be cleared once the surplus is gone, not just written when it appears.
+        # Runs every cycle rather than only when over target, because queued workers on
+        # an older image are cancelled whatever the surplus.
         if config.worker.capacity_fraction is not None:
             live -= _release_surplus_workers(
                 beaker,
                 workspace,
-                worker_name_prefix(queue_name),
+                queue_name,
                 live - num_workers,
-                drain_path=drain_path,
                 current_image_id=_image_id(beaker, config.worker.image_name),
             )
     # How deep to keep the queue. The default assumes long jobs. A stage of short jobs
@@ -2250,8 +2147,6 @@ def _run_cycle(
                     )
                 ],
                 idle_timeout=config.worker.idle_seconds,
-                drain_path=drain_path,
-                name_prefix=worker_name_prefix(queue_name),
                 worker_args=_worker_extra_args(config),
                 extra_env_vars={
                     "OEDATASETS_API_URL": config.worker.datasets_api_url,
@@ -2280,7 +2175,7 @@ def _run_cycle(
             held = _count_urgent_allocated(
                 beaker,
                 workspace,
-                worker_name_prefix(queue_name),
+                queue_name,
                 config.worker.priority,
             )
             urgent = min(allocated, max(0, config.worker.urgent_workers - held))

@@ -88,23 +88,26 @@ def test_the_worker_count_is_not_time_based() -> None:
         )
 
 
-def test_workers_are_named_so_a_run_can_count_its_own() -> None:
-    """Worker names must distinguish one run's workers from another's.
+def test_a_run_counts_only_the_workers_of_its_own_queue() -> None:
+    """Workers are matched on their queue, so concurrent runs do not count each other's.
 
-    The count is a name-prefix match over unfinalized experiments, so a bare
-    `worker_<random>` name would make every concurrent run's workers count toward every
-    other run's target.
+    Every worker is named `worker_<random>`, so the name cannot tell runs apart.
     """
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    mine = mod.worker_name_prefix("user/queue-a")
-    theirs = mod.worker_name_prefix("user/queue-b")
-    assert mine != theirs
-    assert not mine.startswith(theirs) and not theirs.startswith(
-        mine
-    ), "one queue's prefix matches another's, so their worker counts would collide"
-    assert "/" not in mine, "a Beaker experiment name cannot contain a slash"
+    mine = _FakeWorkload("worker_a", 0, queue_name="user/queue")
+    theirs = _FakeWorkload("worker_b", 0, queue_name="user/queue-b")
+    assert mod.is_queue_worker(mine, "user/queue")
+    assert not mod.is_queue_worker(theirs, "user/queue")
+    not_a_worker = _FakeWorkload("supervise", 0)
+    not_a_worker.experiment.tasks[0].container_spec.arguments = [
+        "large_scale_embeddings",
+        "supervise",
+        "--queue_name",
+        "user/queue",
+    ]
+    assert not mod.is_queue_worker(not_a_worker, "user/queue")
 
 
 def test_a_worker_outlasts_the_gap_between_refills() -> None:
@@ -182,16 +185,29 @@ class _FakeSeconds:
         self.seconds = seconds
 
 
+QUEUE = "user/queue"
+
+
+def _worker_task(queue_name: str = QUEUE, **fields: object) -> types.SimpleNamespace:
+    """A fake task whose command is a queue worker for `queue_name`."""
+    spec = types.SimpleNamespace(
+        arguments=["common", "worker", "--queue_name", queue_name], image_id=None
+    )
+    return types.SimpleNamespace(container_spec=spec, **fields)
+
+
 class _FakeExperiment:
-    def __init__(self, name: str, created: int) -> None:
+    def __init__(self, name: str, created: int, queue_name: str) -> None:
         self.name = name
         self.created = _FakeSeconds(created)
-        self.tasks: list[types.SimpleNamespace] = []
+        self.tasks = [_worker_task(queue_name)]
 
 
 class _FakeWorkload:
-    def __init__(self, name: str, created: int, status: int = 0) -> None:
-        self.experiment = _FakeExperiment(name, created)
+    def __init__(
+        self, name: str, created: int, status: int = 0, queue_name: str = QUEUE
+    ) -> None:
+        self.experiment = _FakeExperiment(name, created, queue_name)
         # 4 == running in Beaker's workload status enum; 0 stands in for "not started".
         self.status = status
 
@@ -258,14 +274,13 @@ def test_a_worker_that_stopped_heartbeating_does_not_count() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     # Twenty workloads Beaker still calls live, none of them heartbeating.
     old = int(now) - 7200  # created two hours ago, well past the startup grace
-    workloads = [_FakeWorkload(f"{prefix}_{i}", old) for i in range(20)]
+    workloads = [_FakeWorkload(f"worker_{i}", old) for i in range(20)]
     beaker = _FakeBeaker(workloads, heartbeats=[])
     assert (
-        sum(mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now))
+        sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
         == 0
     ), "dead workers still count, so the pool will strand the last jobs"
 
@@ -275,14 +290,13 @@ def test_a_starting_worker_still_counts() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     workloads = [
-        _FakeWorkload(f"{prefix}_{i}", int(now) - 60, status=3) for i in range(5)
+        _FakeWorkload(f"worker_{i}", int(now) - 60, status=3) for i in range(5)
     ]
     beaker = _FakeBeaker(workloads, heartbeats=[])
     assert (
-        sum(mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now))
+        sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
         == 5
     )
 
@@ -296,14 +310,13 @@ def test_a_busy_worker_counts_via_its_heartbeat() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     workloads = [
-        _FakeWorkload(f"{prefix}_{i}", int(now) - 7200, status=4) for i in range(3)
+        _FakeWorkload(f"worker_{i}", int(now) - 7200, status=4) for i in range(3)
     ]
     beaker = _FakeBeaker(workloads, heartbeats=[int(now) - 10] * 3)
     assert (
-        sum(mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now))
+        sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
         == 3
     )
 
@@ -321,15 +334,14 @@ def test_a_long_queued_worker_still_counts() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     # Queued for five hours, far past any startup window.
     workloads = [
-        _FakeWorkload(f"{prefix}_{i}", int(now) - 18_000, status=2) for i in range(240)
+        _FakeWorkload(f"worker_{i}", int(now) - 18_000, status=2) for i in range(240)
     ]
     beaker = _FakeBeaker(workloads, heartbeats=[])
     assert (
-        sum(mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now))
+        sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
         == 240
     ), "a long-queued worker stopped counting, so the supervisor will launch more"
 
@@ -345,15 +357,14 @@ def test_a_running_worker_is_not_counted_twice() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     # 128 workers launched a minute ago, all already running and all heartbeating.
     workloads = [
-        _FakeWorkload(f"{prefix}_{i}", int(now) - 60, status=4) for i in range(128)
+        _FakeWorkload(f"worker_{i}", int(now) - 60, status=4) for i in range(128)
     ]
     beaker = _FakeBeaker(workloads, heartbeats=[int(now) - 10] * 128)
     assert (
-        sum(mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now))
+        sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
         == 128
     ), "a young running worker is counted by both signals, so the pool is overstated"
 
@@ -367,15 +378,14 @@ def test_workers_outside_beaker_do_not_change_the_beaker_count() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     workloads = [
-        _FakeWorkload(f"{prefix}_{i}", int(now) - 7200, status=4) for i in range(10)
+        _FakeWorkload(f"worker_{i}", int(now) - 7200, status=4) for i in range(10)
     ]
     # Ten Beaker workers heartbeating, plus twenty-five GCE workers on the same queue.
     beaker = _FakeBeaker(workloads, heartbeats=[int(now) - 10] * 35)
     assert (
-        sum(mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now))
+        sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
         == 10
     ), "workers outside Beaker were counted, so they displace Beaker workers"
 
@@ -385,15 +395,14 @@ def test_a_queued_worker_still_counts_while_it_starts() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     # status 2 == queued: scheduled but not executing, so no heartbeat exists yet.
     workloads = [
-        _FakeWorkload(f"{prefix}_{i}", int(now) - 60, status=2) for i in range(10)
+        _FakeWorkload(f"worker_{i}", int(now) - 60, status=2) for i in range(10)
     ]
     beaker = _FakeBeaker(workloads, heartbeats=[])
     assert (
-        sum(mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now))
+        sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
         == 10
     )
 
@@ -615,15 +624,14 @@ def test_a_running_worker_is_never_cancelled_to_free_capacity() -> None:
     Killing one throws away up to a whole unit of work. The claim itself is handed
     back promptly, since the worker rejects its in-flight entry on SIGTERM, but the
     work done so far is gone. Freeing capacity immediately must never cost work: only
-    workers that have not started yet are fair game, and the rest are drained.
+    workers that have not started yet are fair game.
     """
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    running = [_FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4) for i in range(10)]
+    running = [_FakeWorkload(f"worker_r{i}", 1000 + i, status=4) for i in range(10)]
     beaker = _ReleaseBeaker(running)
-    freed = mod._release_surplus_workers(beaker, object(), prefix, surplus=6)
+    freed = mod._release_surplus_workers(beaker, object(), QUEUE, surplus=6)
     assert freed == 0, "running workers were cancelled, losing claimed work"
     assert beaker.cancelled == [], "a running worker was cancelled"
 
@@ -633,10 +641,9 @@ def test_surplus_queued_workers_are_released() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    waiting = [_FakeWorkload(f"{prefix}_w{i}", 1000 + i, status=2) for i in range(10)]
+    waiting = [_FakeWorkload(f"worker_w{i}", 1000 + i, status=2) for i in range(10)]
     beaker = _ReleaseBeaker(waiting)
-    assert mod._release_surplus_workers(beaker, object(), prefix, surplus=4) == 4
+    assert mod._release_surplus_workers(beaker, object(), QUEUE, surplus=4) == 4
     assert len(beaker.cancelled) == 4
 
 
@@ -645,14 +652,13 @@ def test_the_newest_queued_workers_are_released_first() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    waiting = [_FakeWorkload(f"{prefix}_w{i}", 1000 + i, status=2) for i in range(6)]
+    waiting = [_FakeWorkload(f"worker_w{i}", 1000 + i, status=2) for i in range(6)]
     beaker = _ReleaseBeaker(waiting)
-    mod._release_surplus_workers(beaker, object(), prefix, surplus=2)
+    mod._release_surplus_workers(beaker, object(), QUEUE, surplus=2)
     names = sorted(w.experiment.name for w in beaker.cancelled)
     assert names == [
-        f"{prefix}_w4",
-        f"{prefix}_w5",
+        "worker_w4",
+        "worker_w5",
     ], f"released the wrong ones: {names}"
 
 
@@ -661,15 +667,15 @@ def test_releasing_only_touches_this_runs_workers() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     others = [
-        _FakeWorkload(f"worker_someone-else_{i}", 2000 + i, status=2) for i in range(5)
+        _FakeWorkload(f"worker_else_{i}", 2000 + i, status=2, queue_name="someone/else")
+        for i in range(5)
     ]
-    mine = [_FakeWorkload(f"{prefix}_w{i}", 1000 + i, status=2) for i in range(2)]
+    mine = [_FakeWorkload(f"worker_w{i}", 1000 + i, status=2) for i in range(2)]
     beaker = _ReleaseBeaker(others + mine)
-    mod._release_surplus_workers(beaker, object(), prefix, surplus=5)
+    mod._release_surplus_workers(beaker, object(), QUEUE, surplus=5)
     names = {w.experiment.name for w in beaker.cancelled}
-    assert names == {f"{prefix}_w0", f"{prefix}_w1"}, f"cancelled foreign work: {names}"
+    assert names == {"worker_w0", "worker_w1"}, f"cancelled foreign work: {names}"
 
 
 def test_a_failed_cancel_is_not_fatal() -> None:
@@ -677,11 +683,10 @@ def test_a_failed_cancel_is_not_fatal() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    waiting = [_FakeWorkload(f"{prefix}_w{i}", 1000 + i, status=2) for i in range(4)]
+    waiting = [_FakeWorkload(f"worker_w{i}", 1000 + i, status=2) for i in range(4)]
     assert (
         mod._release_surplus_workers(
-            _ReleaseBeaker(waiting, fail=True), object(), prefix, 3
+            _ReleaseBeaker(waiting, fail=True), object(), QUEUE, 3
         )
         == 0
     )
@@ -692,10 +697,9 @@ def test_nothing_is_released_when_the_pool_is_within_target() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    waiting = [_FakeWorkload(f"{prefix}_w{i}", 1000 + i, status=2) for i in range(4)]
+    waiting = [_FakeWorkload(f"worker_w{i}", 1000 + i, status=2) for i in range(4)]
     beaker = _ReleaseBeaker(waiting)
-    assert mod._release_surplus_workers(beaker, object(), prefix, surplus=0) == 0
+    assert mod._release_surplus_workers(beaker, object(), QUEUE, surplus=0) == 0
     assert beaker.cancelled == []
 
 
@@ -724,171 +728,6 @@ def test_queued_allocation_requests_count_against_the_ceiling() -> None:
     ), "a scheduled-only filter excludes queued claims on the allocation"
 
 
-def _drain_list(path: str) -> list[str]:
-    """Read back what the supervisor published."""
-    import json
-
-    with open(path) as f:
-        return json.load(f)["workers"]
-
-
-def test_running_surplus_is_drained_rather_than_left_alone(tmp_path: Path) -> None:
-    """The whole point: a fully running pool over target has to shed something.
-
-    Cancelling cannot touch a running worker, so before the drain list the surplus just
-    sat there. The idle timeout is not a fallback, since it only fires on an empty
-    queue and the queue is kept topped up all run.
-    """
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    running = [_FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4) for i in range(10)]
-    beaker = _ReleaseBeaker(running)
-    drain_path = str(tmp_path / "drain.json")
-
-    freed = mod._release_surplus_workers(
-        beaker, object(), prefix, surplus=3, drain_path=drain_path
-    )
-
-    assert freed == 0, "a running worker was cancelled"
-    assert beaker.cancelled == [], "a running worker was cancelled"
-    # Newest first: the most recently added capacity is the first given back.
-    assert _drain_list(drain_path) == [
-        f"{prefix}_r9",
-        f"{prefix}_r8",
-        f"{prefix}_r7",
-    ], "the surplus was not asked to retire"
-
-
-def test_cancelled_workers_count_against_the_drain(tmp_path: Path) -> None:
-    """Cancelling is free and instant, so it is spent first and the drain covers the rest.
-
-    Draining as many as the surplus on top of the cancellations would shed twice the
-    capacity asked for.
-    """
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    workloads = [_FakeWorkload(f"{prefix}_w{i}", 2000 + i, status=2) for i in range(2)]
-    workloads += [
-        _FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4) for i in range(10)
-    ]
-    beaker = _ReleaseBeaker(workloads)
-    drain_path = str(tmp_path / "drain.json")
-
-    freed = mod._release_surplus_workers(
-        beaker, object(), prefix, surplus=5, drain_path=drain_path
-    )
-
-    assert freed == 2, "the queued workers were not cancelled"
-    drained = _drain_list(drain_path)
-    assert len(drained) == 3, f"shed {freed} + {len(drained)} for a surplus of 5"
-
-
-def test_drain_list_is_cleared_once_the_surplus_is_gone(tmp_path: Path) -> None:
-    """A stale list keeps retiring workers forever, emptying the pool.
-
-    This is why the release path runs every cycle rather than only when over target.
-    """
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    running = [_FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4) for i in range(10)]
-    beaker = _ReleaseBeaker(running)
-    drain_path = str(tmp_path / "drain.json")
-
-    mod._release_surplus_workers(
-        beaker, object(), prefix, surplus=3, drain_path=drain_path
-    )
-    assert _drain_list(drain_path), "nothing was drained to begin with"
-
-    mod._release_surplus_workers(
-        beaker, object(), prefix, surplus=0, drain_path=drain_path
-    )
-    assert _drain_list(drain_path) == [], "the drain list was not cleared"
-
-
-def test_only_this_runs_workers_are_drained(tmp_path: Path) -> None:
-    """The workspace is shared; draining a colleague's worker would be sabotage."""
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    workloads = [_FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4) for i in range(3)]
-    workloads += [
-        _FakeWorkload(f"worker_someone-else_r{i}", 3000 + i, status=4) for i in range(5)
-    ]
-    beaker = _ReleaseBeaker(workloads)
-    drain_path = str(tmp_path / "drain.json")
-
-    mod._release_surplus_workers(
-        beaker, object(), prefix, surplus=4, drain_path=drain_path
-    )
-
-    drained = _drain_list(drain_path)
-    assert all(
-        name.startswith(prefix) for name in drained
-    ), f"drained another run's workers: {drained}"
-
-
-def test_a_failed_publish_is_not_fatal(tmp_path: Path) -> None:
-    """The pool stays over target for a cycle; the next cycle republishes."""
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
-    running = [_FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4) for i in range(10)]
-    beaker = _ReleaseBeaker(running)
-    # A directory that cannot be created, so the publish raises.
-    drain_path = str(tmp_path / "file.txt" / "drain.json")
-    (tmp_path / "file.txt").write_text("not a directory")
-
-    freed = mod._release_surplus_workers(
-        beaker, object(), prefix, surplus=3, drain_path=drain_path
-    )
-    assert freed == 0, "a publish failure should not change what was cancelled"
-
-
-def test_drain_path_is_beside_the_store_not_inside_it() -> None:
-    """Everything under a .zarr prefix belongs to that store's key space.
-
-    The drain list is run bookkeeping, not store content. Written inside the store it
-    shows up in store listings and is copied along by any migration of the store, which
-    is exactly what happened on the first production run.
-    """
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    store = "gs://bucket/run/embeddings.zarr"
-    got = mod._drain_path(store, "patrickj/q-2025")
-    assert ".zarr/" not in got, f"drain list was written inside the store: {got}"
-    assert got == "gs://bucket/run/worker_drain/patrickj-q-2025.json", got
-
-
-def test_drain_path_sits_alongside_the_completion_markers() -> None:
-    """The run directory is the common parent of the store and its marker dirs."""
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    got = mod._drain_path("gs://bucket/run/embeddings.zarr", "u/q")
-    assert got.startswith("gs://bucket/run/"), got
-
-
-def test_drain_path_is_per_queue() -> None:
-    """Several runs share one store, and each has to retire only its own workers."""
-    import importlib
-
-    mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    store = "gs://bucket/run/embeddings.zarr"
-    conus = mod._drain_path(store, "patrickj/conus-2025")
-    au_af = mod._drain_path(store, "patrickj/au-af-2025")
-    assert conus != au_af, "two runs sharing a store would fight over one drain list"
-    assert conus.startswith("gs://bucket/run/"), conus
-
-
 def test_a_stopping_worker_is_not_double_counted_as_starting() -> None:
     """Stopping and uploading_results are running states, not pre-registration ones.
 
@@ -902,15 +741,12 @@ def test_a_stopping_worker_is_not_double_counted_as_starting() -> None:
     assert (
         {5, 6} <= mod.RUNNING_WORKLOAD_STATUSES
     ), "stopping/uploading workers would be counted as starting"
-    prefix = "worker_patrickj-q"
     now = 1_000_000.0
     # Statuses 5 and 6: registered, heartbeat stale, on their way out.
-    workloads = [_FakeWorkload(f"{prefix}_a", int(now) - 60, status=5)]
-    workloads += [_FakeWorkload(f"{prefix}_b", int(now) - 60, status=6)]
+    workloads = [_FakeWorkload("worker_a", int(now) - 60, status=5)]
+    workloads += [_FakeWorkload("worker_b", int(now) - 60, status=6)]
     beaker = _FakeBeaker(workloads, heartbeats=[])
-    got = sum(
-        mod._count_worker_split(beaker, object(), prefix, queue=object(), now=now)
-    )
+    got = sum(mod._count_worker_split(beaker, object(), QUEUE, queue=object(), now=now))
     assert got == 0, f"a stopping worker was counted as starting, got {got}"
 
 
@@ -1342,33 +1178,32 @@ def test_urgent_reserve_reads_priority_as_an_enum_not_a_string() -> None:
         DESCRIPTOR = _Descriptor()
         priority = 4
 
-        class min_runtime:  # noqa: N801
+        class min_runtime:
             seconds = 2700
 
     class _Task:
         system_details = _Details()
+        container_spec = _worker_task().container_spec
 
     class _Experiment:
-        name = "worker_patrickj-test-abc"
+        name = "worker_abc"
         tasks = [_Task()]
 
     class _Workload:
         experiment = _Experiment()
 
     class _Beaker:
-        class workload:  # noqa: N801
+        class workload:
             @staticmethod
             def list(**_kwargs: object) -> list:
                 return [_Workload()]
 
-        class user:  # noqa: N801
+        class user:
             @staticmethod
             def get() -> str:
                 return "me"
 
-    held = mod._count_urgent_allocated(
-        _Beaker(), object(), "worker_patrickj-test", "urgent"
-    )
+    held = mod._count_urgent_allocated(_Beaker(), object(), QUEUE, "urgent")
     assert held == 1, (
         f"an urgent allocated worker was counted as {held}; the reserve must read the "
         "priority enum by number, not by stringifying it"
@@ -1393,7 +1228,7 @@ def test_urgent_reserve_floors_the_allocated_target(
             self.n = n
 
     class _Beaker:
-        class workspace:  # noqa: N801
+        class workspace:
             @staticmethod
             def get(_name: str) -> object:
                 return type("W", (), {"id": "ws"})()
@@ -1452,7 +1287,7 @@ def test_pool_never_targets_zero_without_an_urgent_reserve(
     monkeypatch.setattr(mod, "_allocated_slots_in_use", fake_usage)
 
     class _Beaker:
-        class workspace:  # noqa: N801
+        class workspace:
             @staticmethod
             def get(_name: str) -> object:
                 return type("W", (), {"id": "ws"})()
@@ -1496,12 +1331,12 @@ def test_allocation_usage_counts_a_multi_cluster_job_once() -> None:
     listings = {"ai2/jupiter": [both, jupiter_only], "ai2/ceres": [both]}
 
     class _Beaker:
-        class cluster:  # noqa: N801
+        class cluster:
             @staticmethod
             def get(name: str) -> str:
                 return name
 
-        class job:  # noqa: N801
+        class job:
             @staticmethod
             def list(elegible_for_cluster: str, **_kw: object) -> list:
                 return listings[elegible_for_cluster]
@@ -1528,7 +1363,7 @@ def test_reaper_only_fires_when_the_reserve_is_short() -> None:
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
 
     class _Beaker:
-        class workload:  # noqa: N801
+        class workload:
             @staticmethod
             def list(**_kwargs: object) -> list:
                 raise AssertionError("must not enumerate workers when not short")
@@ -1536,7 +1371,7 @@ def test_reaper_only_fires_when_the_reserve_is_short() -> None:
     for shortfall in (0, -5):
         assert (
             mod._reap_unplaceable_overflow(
-                _Beaker(), object(), "worker_x", "urgent", shortfall, 2700
+                _Beaker(), object(), QUEUE, "urgent", shortfall, 2700
             )
             == 0
         ), "the reaper ran with a full reserve"
@@ -1578,6 +1413,7 @@ def test_reaper_spares_backfill_running_and_urgent_workers(
                                     "system_details": _FakeDetails(
                                         priority, min_runtime
                                     ),
+                                    "container_spec": _worker_task().container_spec,
                                 },
                             )()
                         ],
@@ -1597,7 +1433,7 @@ def test_reaper_spares_backfill_running_and_urgent_workers(
     cancelled: list = []
 
     class _Beaker:
-        class workload:  # noqa: N801
+        class workload:
             @staticmethod
             def list(**_kwargs: object) -> list:
                 return pool
@@ -1606,7 +1442,7 @@ def test_reaper_spares_backfill_running_and_urgent_workers(
             def cancel(*workloads: object) -> None:
                 cancelled.extend(workloads)
 
-        class user:  # noqa: N801
+        class user:
             @staticmethod
             def get() -> str:
                 return "me"
@@ -1619,9 +1455,7 @@ def test_reaper_spares_backfill_running_and_urgent_workers(
             return cls.fromtimestamp(old, tz)  # type: ignore[arg-type]
 
     monkeypatch.setattr(mod, "datetime", _Now)
-    n = mod._reap_unplaceable_overflow(
-        _Beaker(), object(), "worker_x", "urgent", 10, 100
-    )
+    n = mod._reap_unplaceable_overflow(_Beaker(), object(), QUEUE, "urgent", 10, 100)
 
     names = [w.experiment.name for w in cancelled]
     assert names == ["worker_x_stale"], f"cancelled the wrong workers: {names}"
@@ -1636,7 +1470,7 @@ class _FakeDetails:
         self.min_runtime = type("R", (), {"seconds": min_runtime_seconds})()
 
     @property
-    def DESCRIPTOR(self) -> object:  # noqa: N802
+    def DESCRIPTOR(self) -> object:
         names = {4: "JOB_PRIORITY_URGENT", 5: "JOB_PRIORITY_HIGH"}
 
         class _Enum:
@@ -2086,24 +1920,25 @@ def test_allocated_workers_are_counted_by_min_runtime() -> None:
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
 
-    def workload(name: str, seconds: int, status: int) -> types.SimpleNamespace:
+    def workload(
+        name: str, seconds: int, status: int, queue_name: str = QUEUE
+    ) -> types.SimpleNamespace:
         details = types.SimpleNamespace(
             min_runtime=types.SimpleNamespace(seconds=seconds)
         )
-        task = types.SimpleNamespace(system_details=details)
+        task = _worker_task(queue_name, system_details=details)
         return types.SimpleNamespace(
             experiment=types.SimpleNamespace(name=name, tasks=[task]), status=status
         )
 
     workloads = [
-        workload(f"{prefix}_a1", 14400, 4),  # allocated, running
-        workload(f"{prefix}_a2", 7200, 4),  # allocated, running
-        workload(f"{prefix}_a3", 7200, 2),  # allocated, queued
-        workload(f"{prefix}_b1", 0, 4),  # backfill
-        workload(f"{prefix}_b2", 300, 4),  # old 5-minute backfill counts as allocated
-        workload("worker_someone-else_x", 14400, 4),  # another run
+        workload("worker_a1", 14400, 4),  # allocated, running
+        workload("worker_a2", 7200, 4),  # allocated, running
+        workload("worker_a3", 7200, 2),  # allocated, queued
+        workload("worker_b1", 0, 4),  # backfill
+        workload("worker_b2", 300, 4),  # old 5-minute backfill counts as allocated
+        workload("worker_x", 14400, 4, queue_name="someone/else"),  # another run
     ]
 
     class _Beaker:
@@ -2117,7 +1952,7 @@ def test_allocated_workers_are_counted_by_min_runtime() -> None:
             def get() -> str:
                 return "me"
 
-    assert mod._count_allocated(_Beaker(), object(), prefix) == (4, 3)
+    assert mod._count_allocated(_Beaker(), object(), QUEUE) == (4, 3)
 
 
 def test_backfill_is_sized_against_running_allocated_workers() -> None:
@@ -2369,79 +2204,57 @@ def test_the_context_margin_goes_into_entries() -> None:
 
 def _on_image(workload: "_FakeWorkload", image_id: str) -> "_FakeWorkload":
     """Give a fake worker the image its task runs."""
-    spec = types.SimpleNamespace(image_id=image_id)
-    workload.experiment.tasks = [types.SimpleNamespace(container_spec=spec)]
+    workload.experiment.tasks[0].container_spec.image_id = image_id
     return workload
 
 
-def test_workers_on_an_older_image_are_replaced_a_share_at_a_time(
-    tmp_path: Path,
-) -> None:
-    """Queued old-image workers are cancelled; running ones drain a quarter at a time.
+def test_queued_workers_on_an_older_image_are_replaced() -> None:
+    """Queued old-image workers are cancelled; running ones are left to finish.
 
     Cancelling a queued worker costs nothing and its replacement launches on the
-    current image. A running one finishes its job first, and only a share of the pool
-    drains per cycle so a burst of freed allocated slots is not lost to other users.
+    current image.
     """
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     old_running = [
-        _on_image(_FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4), "old")
+        _on_image(_FakeWorkload(f"worker_r{i}", 1000 + i, status=4), "old")
         for i in range(8)
     ]
     new_running = [
-        _on_image(_FakeWorkload(f"{prefix}_n{i}", 2000 + i, status=4), "new")
+        _on_image(_FakeWorkload(f"worker_n{i}", 2000 + i, status=4), "new")
         for i in range(4)
     ]
     old_waiting = [
-        _on_image(_FakeWorkload(f"{prefix}_w{i}", 3000 + i, status=2), "old")
+        _on_image(_FakeWorkload(f"worker_w{i}", 3000 + i, status=2), "old")
         for i in range(3)
     ]
     new_waiting = [
-        _on_image(_FakeWorkload(f"{prefix}_v{i}", 4000 + i, status=2), "new")
+        _on_image(_FakeWorkload(f"worker_v{i}", 4000 + i, status=2), "new")
         for i in range(2)
     ]
     beaker = _ReleaseBeaker(old_running + new_running + old_waiting + new_waiting)
-    drain_path = str(tmp_path / "drain.json")
 
     freed = mod._release_surplus_workers(
-        beaker,
-        object(),
-        prefix,
-        surplus=0,
-        drain_path=drain_path,
-        current_image_id="new",
+        beaker, object(), QUEUE, surplus=0, current_image_id="new"
     )
 
     assert freed == 3
     assert sorted(w.experiment.name for w in beaker.cancelled) == sorted(
         w.experiment.name for w in old_waiting
     ), "only queued workers on the old image are cancelled"
-    drained = _drain_list(drain_path)
-    # 12 running, a quarter is 3, all from the old image, none from the new.
-    assert len(drained) == 3
-    assert set(drained) <= {w.experiment.name for w in old_running}
 
 
-def test_no_current_image_replaces_nothing(tmp_path: Path) -> None:
+def test_no_current_image_replaces_nothing() -> None:
     """Without the current image id, old workers are left alone."""
     import importlib
 
     mod = importlib.import_module("rslp.large_scale_embeddings.supervise")
-    prefix = "worker_patrickj-q"
     workers = [
-        _on_image(_FakeWorkload(f"{prefix}_r{i}", 1000 + i, status=4), "old")
+        _on_image(_FakeWorkload(f"worker_r{i}", 1000 + i, status=4), "old")
         for i in range(4)
     ]
-    workers += [_on_image(_FakeWorkload(f"{prefix}_w0", 3000, status=2), "old")]
+    workers += [_on_image(_FakeWorkload("worker_w0", 3000, status=2), "old")]
     beaker = _ReleaseBeaker(workers)
-    drain_path = str(tmp_path / "drain.json")
-    assert (
-        mod._release_surplus_workers(
-            beaker, object(), prefix, surplus=0, drain_path=drain_path
-        )
-        == 0
-    )
-    assert beaker.cancelled == [] and _drain_list(drain_path) == []
+    assert mod._release_surplus_workers(beaker, object(), QUEUE, surplus=0) == 0
+    assert beaker.cancelled == []

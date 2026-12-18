@@ -420,10 +420,12 @@ while a Dynamic Workload Scheduler Flex Start request for 100 filled in four min
       --scopes=https://www.googleapis.com/auth/cloud-platform \
       --labels=role=embedding-worker \
       --metadata-from-file=startup-script=rslp/large_scale_embeddings/deploy/gce_worker_startup.sh \
-      --metadata=install-nvidia-driver=True,embed-image-tag=rc-20260930d
+      --metadata=install-nvidia-driver=True,embed-queue=user/my-queue,embed-secret-beaker-token=my-beaker-token
 
-Every path, project, secret name and image tag is an instance metadata attribute with
-a default; run `grep 'attr '` on the script for the list. The project defaults to the
+Every path, project, secret name and image tag is an instance metadata attribute.
+`embed-queue` and `embed-secret-beaker-token` are required, since they name the run's
+queue and the secret holding your Beaker token; the rest have defaults. Run
+`grep 'attr \|required '` on the script for the list. The project defaults to the
 VM's own, so the script is not tied to one. The `role=embedding-worker` label is what
 the coverage slide counts to report GCP workers separately from Beaker ones.
 
