@@ -7,6 +7,7 @@ covered crops, or already has a completion marker.
 
 import concurrent.futures
 import functools
+import hashlib
 import json
 import multiprocessing
 import os
@@ -23,6 +24,7 @@ from upath import UPath
 
 import rslp.common.worker
 from rslp.large_scale_embeddings import zarr_store
+from rslp.large_scale_embeddings.coverage import resolve_mask_path
 from rslp.large_scale_embeddings.predict_pipeline import (
     EMBEDDING_DIM,
     PATCH_SIZE,
@@ -32,6 +34,7 @@ from rslp.large_scale_embeddings.predict_pipeline import (
     get_marker_fname,
 )
 from rslp.large_scale_embeddings.tiling import (
+    LAND_STEP_SIZE,
     UTM_MAX_LAT,
     UTM_MIN_LAT,
     bounds_intersect_wedge,
@@ -79,6 +82,108 @@ def _zone_extent(zone_number: int) -> shapely.Polygon:
     """The zone's WGS84 extent across both hemispheres."""
     zone_lon_min = -180 + (zone_number - 1) * 6
     return shapely.box(zone_lon_min, UTM_MIN_LAT, zone_lon_min + 6, UTM_MAX_LAT)
+
+
+def _enumeration_cache_key(
+    job_size: int,
+    epsg_code: int | None,
+    wgs84_bounds: tuple[float, float, float, float] | None,
+    geojson_fname: str | None,
+) -> str:
+    """Identify one enumeration, so a stale cache can never be read as fresh.
+
+    Everything that changes which blocks come out goes into the key: the area
+    arguments, the block size, the sampling step, and the coverage mask itself by
+    size and mtime. Change the mask and the old cache is simply never found.
+
+    Args:
+        job_size: the pixel size of each block.
+        epsg_code: the single-zone restriction, if any.
+        wgs84_bounds: the bounding box restriction, if any.
+        geojson_fname: the footprint restriction, if any.
+
+    Returns:
+        a hex digest naming this enumeration.
+    """
+    try:
+        stat = resolve_mask_path().stat()
+        mask_id = f"{stat.st_size}:{int(stat.st_mtime)}"
+    except OSError:
+        mask_id = "missing"
+    parts = [
+        f"job_size={job_size}",
+        f"epsg={epsg_code}",
+        f"bounds={wgs84_bounds}",
+        f"geojson={geojson_fname}",
+        f"step={LAND_STEP_SIZE}",
+        f"mask={mask_id}",
+    ]
+    if geojson_fname is not None:
+        # How finely a footprint's edges are densified changes which blocks it keeps,
+        # so a cache written before densifying existed is never reused. Added only
+        # with a footprint, so caches of unrestricted runs keep their keys.
+        parts.append(f"edge_segment={ZONE_EDGE_SEGMENT_DEG}")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
+def _read_enumeration_cache(
+    cache_dir: str, key: str
+) -> list[tuple[Projection, PixelBounds]] | None:
+    """Load a cached enumeration, or None if there is not a usable one.
+
+    Never raises: a corrupt or unreadable cache means re-enumerating, which is slow
+    but correct. Failing the cycle instead would be worse.
+
+    Args:
+        cache_dir: where caches live.
+        key: the key from `_enumeration_cache_key`.
+
+    Returns:
+        the cached block list, or None.
+    """
+    path = UPath(cache_dir) / f"enumeration_{key}.json"
+    try:
+        if not path.exists():
+            return None
+        with path.open() as f:
+            raw = json.load(f)
+        tasks = [
+            (Projection.deserialize(entry["projection"]), tuple(entry["bounds"]))
+            for entry in raw
+        ]
+        logger.info("Loaded %d tasks from enumeration cache %s", len(tasks), path)
+        return tasks
+    except Exception:
+        logger.exception("could not read enumeration cache %s; re-enumerating", path)
+        return None
+
+
+def _write_enumeration_cache(
+    cache_dir: str, key: str, tasks: list[tuple[Projection, PixelBounds]]
+) -> None:
+    """Store an enumeration for the next cycle to reuse.
+
+    Never raises: failing to cache costs time, not correctness.
+
+    Args:
+        cache_dir: where caches live.
+        key: the key from `_enumeration_cache_key`.
+        tasks: the enumerated blocks.
+    """
+    path = UPath(cache_dir) / f"enumeration_{key}.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w") as f:
+            json.dump(
+                [
+                    {"projection": projection.serialize(), "bounds": list(bounds)}
+                    for projection, bounds in tasks
+                ],
+                f,
+            )
+        logger.info("Cached %d tasks to %s", len(tasks), path)
+    except Exception:
+        logger.exception("could not write enumeration cache %s", path)
 
 
 def _enumerate_zone(
@@ -210,6 +315,7 @@ def enumerate_blocks(
     wgs84_bounds: tuple[float, float, float, float] | None = None,
     geojson_fname: str | None = None,
     blocks_fname: str | None = None,
+    enumeration_cache_dir: str | None = None,
 ) -> list[tuple[Projection, PixelBounds]]:
     """Every block the run covers, whether or not it has a marker yet.
 
@@ -221,10 +327,16 @@ def enumerate_blocks(
         blocks_fname: limit to the blocks named in this JSON list of `block_id`s. Use
             this for an exact selection: neighboring zones' blocks overlap on the
             ground, so a footprint selects blocks in both.
+        enumeration_cache_dir: directory to cache the result in, or None.
 
     Returns:
         (projection, bounds) per block.
     """
+    cache_key = _enumeration_cache_key(job_size, epsg_code, wgs84_bounds, geojson_fname)
+    cached: list[tuple[Projection, PixelBounds]] | None = None
+    if enumeration_cache_dir is not None:
+        cached = _read_enumeration_cache(enumeration_cache_dir, cache_key)
+
     zone_numbers = [epsg_code % 100] if epsg_code else list(range(1, 61))
 
     geojson_shapes: list[shapely.Geometry] | None = None
@@ -242,7 +354,9 @@ def enumerate_blocks(
         if _zone_reaches(zone, geojson_shapes, wgs84_bounds)
     ]
     tasks: list[tuple[Projection, PixelBounds]] = []
-    if len(zone_numbers) < ENUMERATION_POOL_MIN_ZONES:
+    if cached is not None:
+        tasks = cached
+    elif len(zone_numbers) < ENUMERATION_POOL_MIN_ZONES:
         for zone in zone_numbers:
             tasks.extend(_enumerate_zone(zone, job_size, geojson_shapes, wgs84_bounds))
     else:
@@ -267,6 +381,8 @@ def enumerate_blocks(
                 desc="Enumerating tasks across UTM zones",
             ):
                 tasks.extend(zone_tasks)
+    if cached is None and enumeration_cache_dir is not None:
+        _write_enumeration_cache(enumeration_cache_dir, cache_key, tasks)
 
     logger.info("Got %d total tasks", len(tasks))
     if blocks_fname is not None:
@@ -358,6 +474,7 @@ def get_jobs(
     blocks_fname: str | None = None,
     count: int | None = None,
     job_size: int = DEFAULT_JOB_SIZE,
+    enumeration_cache_dir: str | None = None,
 ) -> list[list[str]]:
     """Get the prediction jobs for every uncompleted block.
 
@@ -384,6 +501,7 @@ def get_jobs(
         count: limit to this many tasks (randomly sampled).
         job_size: the pixel size of each block; a divisor of TILE_SIZE and a multiple
             of PATCH_SIZE.
+        enumeration_cache_dir: directory to cache the block enumeration in, or None.
 
     Returns:
         a list of worker argument lists, one per block.
@@ -398,6 +516,7 @@ def get_jobs(
         wgs84_bounds=wgs84_bounds,
         geojson_fname=geojson_fname,
         blocks_fname=blocks_fname,
+        enumeration_cache_dir=enumeration_cache_dir,
     )
 
     completed_upath = UPath(completed_path)

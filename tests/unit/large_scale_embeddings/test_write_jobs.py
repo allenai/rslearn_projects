@@ -1,10 +1,13 @@
 """Unit tests for rslp.large_scale_embeddings.write_jobs."""
 
+import importlib
 import json
 import pathlib
 from datetime import UTC, datetime
 
+import pytest
 import shapely
+from rasterio.crs import CRS
 from rslearn.const import WGS84_PROJECTION
 from rslearn.utils.geometry import Projection, STGeometry
 
@@ -218,3 +221,32 @@ def test_a_footprint_covering_the_zone_keeps_every_block(
     )
     unrestricted = enumerate_blocks(job_size=8192, epsg_code=32637)
     assert restricted == unrestricted
+
+
+def test_enumeration_cache_skips_the_mask_on_the_second_call(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second enumeration with the same arguments reads the cache."""
+    # Imported by path: the package re-exports a write_jobs function of the same name.
+    write_jobs_module = importlib.import_module(
+        "rslp.large_scale_embeddings.write_jobs"
+    )
+    calls: list[int] = []
+    projection = Projection(CRS.from_epsg(32610), 10, -10)
+
+    def fake_zone(zone_number: int, *args: object) -> list:
+        calls.append(zone_number)
+        return [(projection, (0, 0, 8192, 8192))]
+
+    monkeypatch.setattr(write_jobs_module, "_enumerate_zone", fake_zone)
+    cache_dir = str(tmp_path / "cache")
+
+    first = write_jobs_module.enumerate_blocks(
+        epsg_code=32610, enumeration_cache_dir=cache_dir
+    )
+    second = write_jobs_module.enumerate_blocks(
+        epsg_code=32610, enumeration_cache_dir=cache_dir
+    )
+
+    assert calls == [10]
+    assert [(p.crs, b) for p, b in second] == [(p.crs, b) for p, b in first]
