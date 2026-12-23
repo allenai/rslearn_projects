@@ -149,7 +149,6 @@ POST_CHANGE_CATEGORY_ALIASES = {
     "tree_growth": "vegetation_growth",
     "wetland_growth": "vegetation_growth",
     "tree_crop_growth": "vegetation_growth",
-    "new_reservoir": "new_infrastructure",
     "new_solar": "new_infrastructure",
     "new_wind": "new_infrastructure",
     "new_dam": "new_infrastructure",
@@ -166,7 +165,6 @@ POST_CHANGE_CATEGORY_ALIASES = {
     "small_water_body_level_rise": "land_to_water",
     "coastal_erosion": "land_to_water",
     "borrow_pit": "new_mining_or_quarry",
-    "tree_crop_harvest": "agricultural_activity",
     "resurfaced_road": "new_road",
     # Renamed 2026-11-12.
     "new_crop_field": "new_agriculture",
@@ -182,6 +180,13 @@ POST_CHANGE_CATEGORY_ALIASES = {
 POST_TO_PRE_CHANGE_CATEGORIES = {
     "land_reclamation": "water_to_land",
 }
+
+# forest_loss trains as one of these, chosen by the change's pre-change land cover
+# (2026-12-23); any other pre-change land cover is an error.
+FOREST_LOSS_CATEGORY = "forest_loss"
+FOREST_LOSS_BY_PRE_CATEGORY = {"tree": "tree_loss", "shrub": "shrub_loss"}
+# Annotation categories that are no longer trained and must be relabeled.
+REMOVED_CHANGE_CATEGORIES = {"agricultural_activity"}
 
 # Maps positive-point annotation field -> (label layer name, class-name list).
 CHANGE_CATEGORY_FIELDS = {
@@ -238,11 +243,17 @@ def _change_category_to_id(value: str, class_names: list[str]) -> int:
 def _get_change_categories(pt: dict[str, Any]) -> dict[str, str]:
     """Get a positive point's change categories as training class names.
 
-    Applies CHANGE_CATEGORY_ALIASES and POST_TO_PRE_CHANGE_CATEGORIES. Unset fields
-    are "", and unknown values are returned unchanged (they rasterize as nodata).
+    Applies CHANGE_CATEGORY_ALIASES and POST_TO_PRE_CHANGE_CATEGORIES, then splits
+    forest_loss into FOREST_LOSS_BY_PRE_CATEGORY by the point's pre_category. Unset
+    fields are "", and unknown values are returned unchanged (they rasterize as
+    nodata).
 
     Returns:
         map from change-category field (CHANGE_CATEGORY_FIELDS) to class name.
+
+    Raises:
+        ValueError: for a category in REMOVED_CHANGE_CATEGORIES, or forest_loss on a
+            point whose pre_category is not in FOREST_LOSS_BY_PRE_CATEGORY.
     """
     values = {field: pt.get(field) or "" for field in CHANGE_CATEGORY_FIELDS}
     post_value = values["post_change_category"]
@@ -250,10 +261,39 @@ def _get_change_categories(pt: dict[str, Any]) -> dict[str, str]:
         values["post_change_category"] = ""
         if not values["pre_change_category"]:
             values["pre_change_category"] = POST_TO_PRE_CHANGE_CATEGORIES[post_value]
-    return {
+    categories = {
         field: CHANGE_CATEGORY_ALIASES[field].get(value, value)
         for field, value in values.items()
     }
+    for field, value in categories.items():
+        if value in REMOVED_CHANGE_CATEGORIES:
+            raise ValueError(f"{field} {value} is no longer a training category")
+    if categories["pre_change_category"] == FOREST_LOSS_CATEGORY:
+        pre_category = pt.get("pre_category") or ""
+        if pre_category not in FOREST_LOSS_BY_PRE_CATEGORY:
+            raise ValueError(
+                f"{FOREST_LOSS_CATEGORY} needs pre_category tree or shrub, "
+                f"got {pre_category!r}"
+            )
+        categories["pre_change_category"] = FOREST_LOSS_BY_PRE_CATEGORY[pre_category]
+    return categories
+
+
+def _change_category_errors(pt: dict[str, Any]) -> list[str]:
+    """_get_change_categories errors of both changes of a positive point."""
+    try:
+        changes = point_changes(pt)
+    except ValueError:
+        return []  # reported by _validate_positive_point_dates
+    errors = []
+    for name, change in zip(("first change", "second change"), changes):
+        if change is None:
+            continue
+        try:
+            _get_change_categories(change.as_point_fields())
+        except ValueError as e:
+            errors.append(f"{name}: {e}")
+    return errors
 
 
 def _get_unknown_categories(entries: list[dict[str, Any]]) -> Counter[str]:
@@ -1271,6 +1311,7 @@ def prepare(
     # three date fields, some don't).
     mixed_warnings: list[str] = []
 
+    category_errors: list[str] = []
     for source_path, source_idx, entry in entries:
         _validate_positive_point_dates(entry)
         missing_date_points = _get_positive_points_missing_dates(entry)
@@ -1297,6 +1338,21 @@ def prepare(
             continue
         seen_window_keys.add(window_key)
         pending.append(entry)
+        # Only entries that are trained are checked.
+        for pt in entry.get("positive_points", []):
+            if missing_date_fields(pt):
+                continue
+            for error in _change_category_errors(pt):
+                category_errors.append(
+                    f"{source_path} index {source_idx} (window "
+                    f"{entry['group']}/{entry['window_name']}) point "
+                    f"lon={pt.get('lon')} lat={pt.get('lat')}: {error}"
+                )
+    if category_errors:
+        raise ValueError(
+            f"{len(category_errors)} positive point(s) with change categories that "
+            "cannot be trained:\n" + "\n".join(category_errors)
+        )
 
     print(
         f"{len(pending)} to check/process, "

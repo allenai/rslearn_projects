@@ -129,7 +129,7 @@ model:
           - class_path: rslearn.models.conv.Conv
             init_args:
               in_channels: 128
-              out_channels: 8
+              out_channels: 9
               kernel_size: 1
               activation: {class_path: torch.nn.Identity}
           - class_path: rslp.olmoearth_lcc.lcc_model.components.BalancedSegmentationHead
@@ -152,7 +152,7 @@ model:
           - class_path: rslearn.models.conv.Conv
             init_args:
               in_channels: 128
-              out_channels: 20
+              out_channels: 21
               kernel_size: 1
               activation: {class_path: torch.nn.Identity}
           - class_path: rslp.olmoearth_lcc.lcc_model.components.BalancedSegmentationHead
@@ -558,7 +558,7 @@ data:
           pre_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 8
+              num_classes: 9
               nodata_value: 0
               enable_confusion_matrix: true
               enable_f1_metric: true
@@ -580,18 +580,19 @@ data:
               class_names:
               - nodata
               - none
-              - forest_loss
+              - tree_loss
               - removed_building
               - wetland_loss
               - water_to_land
               - removed_crop_structure
               - mangrove_loss
+              - shrub_loss
               metric_kwargs:
                 average: micro
           post_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 20
+              num_classes: 21
               nodata_value: 0
               enable_confusion_matrix: true
               enable_f1_metric: true
@@ -613,11 +614,12 @@ data:
               - selective_logging
               - landslide
               - settlement
-              - agricultural_activity
+              - tree_crop_harvest
               - burned
               - flooding
               - storm_damage
               - vegetation_dieback
+              - new_reservoir
               metric_kwargs:
                 average: micro
           # Classes are the 22 input timestep indices (mapped from the labeled dates

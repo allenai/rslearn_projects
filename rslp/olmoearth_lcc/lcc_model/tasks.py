@@ -359,7 +359,7 @@ class LCCMultiTask(MultiTask):
     def process_output(
         self, raw_output: Any, metadata: SampleMetadata
     ) -> npt.NDArray[np.uint16]:
-        """Stack per-task outputs into a 58-band uint16 CHW array.
+        """Stack per-task outputs into a 60-band uint16 CHW array.
 
         The two timestamp bands hold the predicted pre-change and post-change
         dates as integer days since 1970-01-01, derived from the per-pixel

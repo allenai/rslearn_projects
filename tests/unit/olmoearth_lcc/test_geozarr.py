@@ -232,8 +232,8 @@ def test_full_store(tmp_path: pathlib.Path) -> None:
     assert {name: a.shape[0] for name, a in prob_arrays.items()} == {
         "src_probs": 10,
         "dst_probs": 10,
-        "pre_change_probs": 7,
-        "post_change_probs": 19,
+        "pre_change_probs": 8,
+        "post_change_probs": 20,
     }
     projection, bounds = _first_window(10)
     geozarr.write_window(

@@ -1,6 +1,6 @@
 """Band layout of the LCC model output.
 
-The model's ``output_change`` layer has OUTPUT_BANDS: 58 uint16 bands with
+The model's ``output_change`` layer has OUTPUT_BANDS: 60 uint16 bands with
 probabilities scaled 0-255, the predicted change dates as days since 1970-01-01,
 and the three (optionally calibrated, see calibration.py) score bands scaled 0-255
 (see tasks.LCCMultiTask.process_output).
@@ -36,16 +36,19 @@ LC_CLASS_NAMES = [
 # nodata (masked, no point or neither field set); class 1 = "none" (this field unset
 # but the other field is set); classes >= 2 = the annotated options. The annotation
 # lab (olmoearth_studio/ui/labs/lcc-annotator/FIELDS.md) offers finer categories,
-# which prepare.py maps onto these classes.
+# which prepare.py maps onto these classes. tree_loss and shrub_loss exist only in
+# training: prepare.py splits the forest_loss annotation category by the pre-change
+# land cover (2026-12-23).
 PRE_CHANGE_CATEGORY_NAMES = [
     "nodata",
     "none",
-    "forest_loss",
+    "tree_loss",
     "removed_building",
     "wetland_loss",
     "water_to_land",
     "removed_crop_structure",
     "mangrove_loss",
+    "shrub_loss",
 ]
 POST_CHANGE_CATEGORY_NAMES = [
     "nodata",
@@ -63,11 +66,12 @@ POST_CHANGE_CATEGORY_NAMES = [
     "selective_logging",
     "landslide",
     "settlement",
-    "agricultural_activity",
+    "tree_crop_harvest",
     "burned",
     "flooding",
     "storm_damage",
     "vegetation_dieback",
+    "new_reservoir",
 ]
 
 # Change-category output bands, in the same order as the model output and the

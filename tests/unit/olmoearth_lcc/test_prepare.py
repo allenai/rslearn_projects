@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -29,6 +30,7 @@ from rslp.olmoearth_lcc.lcc_model.prepare import (
     _sidecar_dates_match,
     _validate_positive_point_dates,
     positive_point_dates_valid,
+    prepare,
 )
 from rslp.olmoearth_lcc.lcc_model.timestamp_encoding import DAYS_NODATA, UNIX_EPOCH
 from rslp.olmoearth_lcc.lcc_model.transforms import QUARTERLY_PERIOD
@@ -76,7 +78,15 @@ def _change_labels(point: dict[str, Any]) -> tuple[str, str]:
 @pytest.mark.parametrize(
     "point,expected",
     [
-        ({"pre_change_category": "forest_loss"}, ("forest_loss", "none")),
+        # forest_loss trains as tree_loss / shrub_loss by the pre-change land cover.
+        (
+            {"pre_change_category": "forest_loss", "pre_category": "tree"},
+            ("tree_loss", "none"),
+        ),
+        (
+            {"pre_change_category": "forest_loss", "pre_category": "shrub"},
+            ("shrub_loss", "none"),
+        ),
         ({"post_change_category": "burned"}, ("none", "burned")),
         ({"post_change_category": "storm_damage"}, ("none", "storm_damage")),
         ({"pre_change_category": "mangrove_loss"}, ("mangrove_loss", "none")),
@@ -100,10 +110,9 @@ def _change_labels(point: dict[str, Any]) -> tuple[str, str]:
         ),
         ({"post_change_category": "tree_crop_growth"}, ("none", "vegetation_growth")),
         ({"post_change_category": "wetland_growth"}, ("none", "vegetation_growth")),
-        (
-            {"post_change_category": "tree_crop_harvest"},
-            ("none", "agricultural_activity"),
-        ),
+        ({"post_change_category": "tree_crop_harvest"}, ("none", "tree_crop_harvest")),
+        ({"post_change_category": "new_reservoir"}, ("none", "new_reservoir")),
+        ({"post_change_category": "new_dam"}, ("none", "new_infrastructure")),
         ({"post_change_category": "other_land_to_water"}, ("none", "land_to_water")),
         (
             {"pre_change_category": "small_water_body_level_drop"},
@@ -113,7 +122,10 @@ def _change_labels(point: dict[str, Any]) -> tuple[str, str]:
         ({"post_change_category": "ice_loss"}, ("nodata", "nodata")),
         ({"pre_change_category": "ice_loss"}, ("nodata", "nodata")),
         # Names from before the 2026-11-12 renames still map.
-        ({"pre_change_category": "deforestation"}, ("forest_loss", "none")),
+        (
+            {"pre_change_category": "deforestation", "pre_category": "tree"},
+            ("tree_loss", "none"),
+        ),
         ({"pre_change_category": "urban_erosion"}, ("removed_building", "none")),
         ({"post_change_category": "mining"}, ("none", "new_mining_or_quarry")),
         ({"post_change_category": "wildfire"}, ("none", "burned")),
@@ -141,6 +153,36 @@ def test_change_category_labels(
     point: dict[str, Any], expected: tuple[str, str]
 ) -> None:
     assert _change_labels(point) == expected
+
+
+@pytest.mark.parametrize(
+    "point",
+    [
+        {"pre_change_category": "forest_loss", "pre_category": "grassland"},
+        {"pre_change_category": "forest_loss"},
+        {"post_change_category": "agricultural_activity"},
+    ],
+)
+def test_untrainable_change_categories(point: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        _labels_at_point(point)
+
+
+def test_prepare_lists_untrainable_change_categories(tmp_path: Any) -> None:
+    """prepare() names every positive point it cannot train before doing any work."""
+    bad = {
+        **DATED_POINT,
+        "lon": LON,
+        "lat": LAT,
+        "pre_category": "grassland",
+        "post_category": "agriculture",
+        "pre_change_category": "forest_loss",
+    }
+    entry = {"group": "g", "window_name": "w", "positive_points": [bad, bad]}
+    path = tmp_path / "entries.json"
+    path.write_text(json.dumps([entry]))
+    with pytest.raises(ValueError, match="2 positive point"):
+        prepare(v2_json_paths=[str(path)], ds_path=str(tmp_path / "ds"))
 
 
 def test_mangrove_land_cover() -> None:

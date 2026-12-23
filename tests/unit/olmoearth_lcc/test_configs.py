@@ -129,4 +129,4 @@ def test_predict_rslearn_config_output_bands() -> None:
 
 
 def test_output_band_count() -> None:
-    assert len(output_bands.OUTPUT_BANDS) == 58
+    assert len(output_bands.OUTPUT_BANDS) == 60

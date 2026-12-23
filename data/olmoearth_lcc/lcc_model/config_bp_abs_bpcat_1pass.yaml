@@ -22,8 +22,8 @@ model:
             use_legacy_timestamps: false
         num_classes_src: 11
         num_classes_dst: 11
-        num_classes_pre_change: 8
-        num_classes_post_change: 20
+        num_classes_pre_change: 9
+        num_classes_post_change: 21
         num_timesteps: 22
         embedding_dim: 768
         decoder_stages:
@@ -524,7 +524,7 @@ data:
           pre_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 8
+              num_classes: 9
               nodata_value: 0
               enable_confusion_matrix: true
               enable_f1_metric: true
@@ -546,18 +546,19 @@ data:
               class_names:
               - nodata
               - none
-              - forest_loss
+              - tree_loss
               - removed_building
               - wetland_loss
               - water_to_land
               - removed_crop_structure
               - mangrove_loss
+              - shrub_loss
               metric_kwargs:
                 average: micro
           post_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 20
+              num_classes: 21
               nodata_value: 0
               enable_confusion_matrix: true
               enable_f1_metric: true
@@ -592,11 +593,12 @@ data:
               - selective_logging
               - landslide
               - settlement
-              - agricultural_activity
+              - tree_crop_harvest
               - burned
               - flooding
               - storm_damage
               - vegetation_dieback
+              - new_reservoir
               metric_kwargs:
                 average: micro
           # Classes are the 22 input timestep indices; valid only at change points.

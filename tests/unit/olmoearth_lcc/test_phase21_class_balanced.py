@@ -38,7 +38,7 @@ from rslp.olmoearth_lcc.lcc_model.tiling import (
 
 TIMESTAMP = datetime(2025, 6, 1, tzinfo=timezone.utc)
 NEW_BUILDING = POST_CHANGE_CATEGORY_NAMES.index("new_building")
-FOREST_LOSS = PRE_CHANGE_CATEGORY_NAMES.index("forest_loss")
+FOREST_LOSS = PRE_CHANGE_CATEGORY_NAMES.index("tree_loss")
 BARE = LC_CLASS_NAMES.index("bare")
 TREE = LC_CLASS_NAMES.index("tree")
 URBAN = LC_CLASS_NAMES.index("urban/built-up")
@@ -145,7 +145,7 @@ def test_phase21_reads_store(tmp_path: pathlib.Path, detail: str) -> None:
     )
     assert {cand["class_key"] for cand in candidates} == {
         "post:new_building",
-        "pre:forest_loss",
+        "pre:tree_loss",
     }
     for cand in candidates:
         entry = phase21.candidate_to_entry(cand, "phase21", 128)

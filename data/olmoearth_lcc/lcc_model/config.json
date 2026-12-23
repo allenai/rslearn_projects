@@ -74,11 +74,12 @@
         "selective_logging",
         "landslide",
         "settlement",
-        "agricultural_activity",
+        "tree_crop_harvest",
         "burned",
         "flooding",
         "storm_damage",
-        "vegetation_dieback"
+        "vegetation_dieback",
+        "new_reservoir"
       ],
       "type": "raster"
     },
@@ -97,12 +98,13 @@
       "class_names": [
         "nodata",
         "none",
-        "forest_loss",
+        "tree_loss",
         "removed_building",
         "wetland_loss",
         "water_to_land",
         "removed_crop_structure",
-        "mangrove_loss"
+        "mangrove_loss",
+        "shrub_loss"
       ],
       "type": "raster"
     },
@@ -196,12 +198,13 @@
             "ts_post_days",
             "pre_change_nodata",
             "pre_change_none",
-            "pre_change_forest_loss",
+            "pre_change_tree_loss",
             "pre_change_removed_building",
             "pre_change_wetland_loss",
             "pre_change_water_to_land",
             "pre_change_removed_crop_structure",
             "pre_change_mangrove_loss",
+            "pre_change_shrub_loss",
             "post_change_nodata",
             "post_change_none",
             "post_change_vegetation_growth",
@@ -217,11 +220,12 @@
             "post_change_selective_logging",
             "post_change_landslide",
             "post_change_settlement",
-            "post_change_agricultural_activity",
+            "post_change_tree_crop_harvest",
             "post_change_burned",
             "post_change_flooding",
             "post_change_storm_damage",
             "post_change_vegetation_dieback",
+            "post_change_new_reservoir",
             "score_binary_change",
             "score_pre_change",
             "score_post_change"
@@ -777,12 +781,13 @@
       "class_names": [
         "nodata",
         "none",
-        "forest_loss",
+        "tree_loss",
         "removed_building",
         "wetland_loss",
         "water_to_land",
         "removed_crop_structure",
-        "mangrove_loss"
+        "mangrove_loss",
+        "shrub_loss"
       ],
       "type": "raster"
     },
@@ -814,11 +819,12 @@
         "selective_logging",
         "landslide",
         "settlement",
-        "agricultural_activity",
+        "tree_crop_harvest",
         "burned",
         "flooding",
         "storm_damage",
-        "vegetation_dieback"
+        "vegetation_dieback",
+        "new_reservoir"
       ],
       "type": "raster"
     },

@@ -124,7 +124,7 @@ model:
           - class_path: rslearn.models.conv.Conv
             init_args:
               in_channels: 128
-              out_channels: 8
+              out_channels: 9
               kernel_size: 1
               activation: {class_path: torch.nn.Identity}
           - class_path: rslearn.train.tasks.segmentation.SegmentationHead
@@ -147,7 +147,7 @@ model:
           - class_path: rslearn.models.conv.Conv
             init_args:
               in_channels: 128
-              out_channels: 20
+              out_channels: 21
               kernel_size: 1
               activation: {class_path: torch.nn.Identity}
           - class_path: rslearn.train.tasks.segmentation.SegmentationHead
@@ -225,13 +225,13 @@ data:
           pre_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 8
+              num_classes: 9
               output_probs: true
               prob_scales: [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
           post_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 20
+              num_classes: 21
               output_probs: true
               prob_scales: [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
           # Date (days since 1970-01-01) of the argmax timestep of the predicted change

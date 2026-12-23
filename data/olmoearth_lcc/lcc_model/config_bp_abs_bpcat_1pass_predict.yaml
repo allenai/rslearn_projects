@@ -13,8 +13,8 @@ model:
             use_legacy_timestamps: false
         num_classes_src: 11
         num_classes_dst: 11
-        num_classes_pre_change: 8
-        num_classes_post_change: 20
+        num_classes_pre_change: 9
+        num_classes_post_change: 21
         num_timesteps: 22
         embedding_dim: 768
         decoder_stages:
@@ -98,12 +98,12 @@ data:
           pre_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 8
+              num_classes: 9
               nodata_value: 0
           post_change:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
             init_args:
-              num_classes: 20
+              num_classes: 21
               nodata_value: 0
           ts_start:
             class_path: rslearn.train.tasks.segmentation.SegmentationTask
