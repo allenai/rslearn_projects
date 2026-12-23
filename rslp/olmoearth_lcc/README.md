@@ -129,17 +129,20 @@ points that have at least one of these fields. The annotation lab's labels are
 documented in `olmoearth_studio/ui/labs/lcc-annotator/FIELDS.md`. The model is
 trained on these classes:
 
-- Pre-change: forest_loss, removed_building, wetland_loss, water_to_land,
-  removed_crop_structure, mangrove_loss.
+- Pre-change: tree_loss, removed_building, wetland_loss, water_to_land,
+  removed_crop_structure, mangrove_loss, shrub_loss.
 - Post-change: vegetation_growth, new_building, new_road, new_infrastructure,
   new_agriculture, new_aquafarm, site_clearing, land_to_water, new_mining_or_quarry,
   new_crop_structure, selective_logging, landslide, settlement,
-  agricultural_activity, burned, flooding, storm_damage, vegetation_dieback.
+  tree_crop_harvest, burned, flooding, storm_damage, vegetation_dieback,
+  new_reservoir.
 
 The finer lab labels are mapped onto those classes by `prepare.py` (e.g. new_solar
 and the other new_* infrastructure labels -> new_infrastructure, tree_crop_growth ->
-vegetation_growth, tree_crop_harvest -> agricultural_activity, borrow_pit ->
-new_mining_or_quarry, resurfaced_road -> new_road); ice_loss (a pre-change category since 2026-11-25) and
+vegetation_growth, borrow_pit -> new_mining_or_quarry, resurfaced_road -> new_road).
+The forest_loss label trains as tree_loss or shrub_loss by the change's pre-change land
+cover; any other pre-change land cover, and the retired agricultural_activity label,
+make `prepare.py` stop with a list of the points to fix (2026-12-23). ice_loss (a pre-change category since 2026-11-25) and
 ice_gain have no class yet and are masked like any unknown category. Names from before the 2026-11-12 renames (deforestation, mining, wildfire,
 water_expand, ...) still map to their new classes.
 
@@ -532,7 +535,7 @@ builds the 22-image stack without needing annotations or multiple frequent optio
 
 #### Output
 
-Per-window output at `<window>/layers/output_change/<bandset>/geotiff.tif` (58 uint16
+Per-window output at `<window>/layers/output_change/<bandset>/geotiff.tif` (60 uint16
 bands):
 - `binary`: 3-channel probability map (nodata / no_change / change)
 - `src`: 11-channel source category probabilities
