@@ -1,9 +1,10 @@
 """Band layout of the LCC model output.
 
-The model's ``output_change`` layer has OUTPUT_BANDS: 60 uint16 bands with
+The model's ``output_change`` layer has OUTPUT_BANDS: 86 uint16 bands with
 probabilities scaled 0-255, the predicted change dates as days since 1970-01-01,
-and the three (optionally calibrated, see calibration.py) score bands scaled 0-255
-(see tasks.LCCMultiTask.process_output).
+the three (optionally calibrated, see calibration.py) score bands scaled 0-255, and
+the per-category (optionally calibrated) scores of both change category heads scaled
+0-255 (see tasks.LCCMultiTask.process_output).
 """
 
 NUM_LC_CLASSES = 11
@@ -88,6 +89,17 @@ POST_CHANGE_BAND_OFFSET = PRE_CHANGE_BAND_OFFSET + len(PRE_CHANGE_BANDS)
 SCORE_BANDS = ["score_binary_change", "score_pre_change", "score_post_change"]
 SCORE_BAND_OFFSET = POST_CHANGE_BAND_OFFSET + len(POST_CHANGE_BANDS)
 
+# Per-category score bands (see calibration.class_score_bands), after the score
+# bands: one per change category of each head, without nodata and none.
+PRE_CLASS_SCORE_BANDS = [
+    f"class_score_pre_{name}" for name in PRE_CHANGE_CATEGORY_NAMES[2:]
+]
+POST_CLASS_SCORE_BANDS = [
+    f"class_score_post_{name}" for name in POST_CHANGE_CATEGORY_NAMES[2:]
+]
+PRE_CLASS_SCORE_BAND_OFFSET = SCORE_BAND_OFFSET + len(SCORE_BANDS)
+POST_CLASS_SCORE_BAND_OFFSET = PRE_CLASS_SCORE_BAND_OFFSET + len(PRE_CLASS_SCORE_BANDS)
+
 OUTPUT_LAYER = "output_change"
 OUTPUT_BANDS = [
     "binary_nodata",
@@ -106,6 +118,8 @@ OUTPUT_BANDS = [
     *PRE_CHANGE_BANDS,
     *POST_CHANGE_BANDS,
     *SCORE_BANDS,
+    *PRE_CLASS_SCORE_BANDS,
+    *POST_CLASS_SCORE_BANDS,
 ]
 
 # Class index of the "none" category in both change category heads (index 0 is

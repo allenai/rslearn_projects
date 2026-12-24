@@ -17,8 +17,11 @@ from rslp.olmoearth_lcc.lcc_model.output_bands import (
     POST_CHANGE_BAND_OFFSET,
     POST_CHANGE_BANDS,
     POST_CHANGE_CATEGORY_NAMES,
+    POST_CLASS_SCORE_BAND_OFFSET,
     PRE_CHANGE_BAND_OFFSET,
     PRE_CHANGE_BANDS,
+    PRE_CHANGE_CATEGORY_NAMES,
+    PRE_CLASS_SCORE_BAND_OFFSET,
     SCORE_BAND_OFFSET,
     SRC_BAND_OFFSET,
     TS_POST_DAYS_BAND,
@@ -153,7 +156,7 @@ def test_store_round_trip(tmp_path: pathlib.Path) -> None:
     # An existing store with the same detail mode is reused; another one fails.
     geozarr.ensure_store(store_path)
     with pytest.raises(ValueError):
-        geozarr.ensure_store(store_path, detail=geozarr.DETAIL_FULL)
+        geozarr.ensure_store(store_path, detail=geozarr.DETAIL_CALIBRATED)
 
     projection, bounds = _first_window(10)
     rng = np.random.default_rng(0)
@@ -194,13 +197,13 @@ def test_store_round_trip(tmp_path: pathlib.Path) -> None:
         chunk_dir = tmp_path / "lcc.zarr" / "utm10" / name / "c"
         assert len([p for p in chunk_dir.rglob("*") if p.is_file()]) == 1
 
-    # read_window returns the same data; compact stores have no probabilities.
+    # read_window returns the same data; compact stores have no class scores.
     arrays = geozarr.read_window(store_path, projection, bounds)
     assert set(arrays) == {geozarr.CHANGE_ARRAY, geozarr.CHANGE_DATES_ARRAY}
     np.testing.assert_array_equal(arrays[geozarr.CHANGE_ARRAY], change)
     np.testing.assert_array_equal(arrays[geozarr.CHANGE_DATES_ARRAY], dates)
 
-    # Compact stores have no probability arrays.
+    # Compact stores have no per-category score arrays.
     with pytest.raises(KeyError):
         geozarr.write_window(
             store_path,
@@ -208,50 +211,65 @@ def test_store_round_trip(tmp_path: pathlib.Path) -> None:
             bounds,
             change,
             dates,
-            prob_arrays=geozarr.prob_window_arrays(
+            class_score_arrays=geozarr.class_score_window_arrays(
                 np.zeros((len(OUTPUT_BANDS), PATCH_SIZE, PATCH_SIZE), dtype=np.uint16)
             ),
         )
 
 
-def test_full_store(tmp_path: pathlib.Path) -> None:
+def test_calibrated_store(tmp_path: pathlib.Path) -> None:
     store_path = str(tmp_path / "lcc.zarr")
-    geozarr.init_store(store_path, detail=geozarr.DETAIL_FULL, zone_numbers=[10])
-    assert geozarr.read_store_detail(store_path) == geozarr.DETAIL_FULL
-    geozarr.ensure_store(store_path, detail=geozarr.DETAIL_FULL)
+    calibration = {"post": {"a": 0.6, "b": -0.1}, "source": "test"}
+    geozarr.init_store(
+        store_path,
+        detail=geozarr.DETAIL_CALIBRATED,
+        zone_numbers=[10],
+        score_calibration=calibration,
+    )
+    assert geozarr.read_store_detail(store_path) == geozarr.DETAIL_CALIBRATED
+    geozarr.ensure_store(store_path, detail=geozarr.DETAIL_CALIBRATED)
     with pytest.raises(ValueError):
         geozarr.ensure_store(store_path)
 
     new_building = POST_CHANGE_CATEGORY_NAMES.index("new_building")
+    shrub_loss = PRE_CHANGE_CATEGORY_NAMES.index("shrub_loss")
     pixel = _pixel(200, NONE_CATEGORY_IDX, new_building)
+    pixel[POST_CLASS_SCORE_BAND_OFFSET + new_building - 2] = 150
+    pixel[PRE_CLASS_SCORE_BAND_OFFSET + shrub_loss - 2] = 3
     arr = np.broadcast_to(
         pixel[:, None, None], (len(OUTPUT_BANDS), PATCH_SIZE, PATCH_SIZE)
     ).copy()
     change, dates = geozarr.geozarr_window_arrays(arr)
-    prob_arrays = geozarr.prob_window_arrays(arr)
-    assert {name: a.shape[0] for name, a in prob_arrays.items()} == {
-        "src_probs": 10,
-        "dst_probs": 10,
-        "pre_change_probs": 8,
-        "post_change_probs": 20,
+    class_score_arrays = geozarr.class_score_window_arrays(arr)
+    assert {name: a.shape[0] for name, a in class_score_arrays.items()} == {
+        "pre_change_class_scores": len(PRE_CHANGE_CATEGORY_NAMES) - 2,
+        "post_change_class_scores": len(POST_CHANGE_CATEGORY_NAMES) - 2,
     }
     projection, bounds = _first_window(10)
     geozarr.write_window(
-        store_path, projection, bounds, change, dates, prob_arrays=prob_arrays
+        store_path,
+        projection,
+        bounds,
+        change,
+        dates,
+        class_score_arrays=class_score_arrays,
     )
 
     arrays = geozarr.read_window(store_path, projection, bounds)
-    post_probs = arrays["post_change_probs"]
-    # Band 0 is "none" (the nodata class is not stored).
-    assert post_probs.dtype == np.uint8
-    assert post_probs[new_building - 1, 0, 0] == 170
-    assert arrays["src_probs"][9 - 1, 0, 0] == 200
-    assert arrays["pre_change_probs"][NONE_CATEGORY_IDX - 1, 0, 0] == 180
+    post_scores = arrays["post_change_class_scores"]
+    # Band 0 is the first category (nodata and none are not stored), and nothing
+    # is zeroed.
+    assert post_scores.dtype == np.uint8
+    assert post_scores[new_building - 2, 0, 0] == 150
+    assert arrays["pre_change_class_scores"][shrub_loss - 2, 0, 0] == 3
 
     group = zarr.open_group(store_path, path="utm10", mode="r")
-    band_coord = group["post_change_probs_band"]
+    band_coord = group["post_change_class_scores_band"]
     assert isinstance(band_coord, zarr.Array)
-    assert np.asarray(band_coord[:2]).tolist() == ["none", "vegetation_growth"]
+    assert np.asarray(band_coord[:2]).tolist() == ["vegetation_growth", "new_building"]
+    root = zarr.open_group(store_path, mode="r")
+    assert "class_scores" in str(root.attrs["description"])
+    assert root.attrs[geozarr.SCORE_CALIBRATION_ATTR] == calibration
 
 
 def test_write_window_rejects_southern_crs(tmp_path: pathlib.Path) -> None:

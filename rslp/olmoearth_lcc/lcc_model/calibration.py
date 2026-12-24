@@ -13,6 +13,11 @@ remapped to estimates of precision, fitted on the validation set (see
 - pre/post change category, where the head's argmax is none:
   P(none is correct) = 1 - sigmoid(a * x + b).
 
+- per-category scores (class_score_bands): for every category c of a change
+  category head (not only the argmax), P(c) = sigmoid(a * x_c + b) with the head's
+  curve and x_c = log10(p_c / p_none). Used to threshold each category at a chosen
+  validation recall (low thresholds that a 0-255 softmax band can't represent).
+
 Each head only uses its own outputs, so the binary and category scores can be
 inconsistent. x and m are clipped to [-X_CLIP, X_CLIP], the range the validation
 fit saw (its float16 probabilities were clipped at PROB_EPS).
@@ -294,3 +299,45 @@ def fit_score_calibration(
             shift=shift,
         )
     return ScoreCalibration(**curves, source=source), stats
+
+
+def class_scores(probs: torch.Tensor, curve: Curve | None) -> torch.Tensor:
+    """Get the per-category scores of a change-category head.
+
+    Args:
+        probs: (C, H, W) head softmax ([nodata, none, categories...]).
+        curve: the head's curve, or None for the raw category probabilities.
+
+    Returns:
+        the (C - 2, H, W) scores in [0, 1], one per category (without nodata and
+        none): sigmoid(a * x_c + b) with x_c = log10(p_c / p_none).
+    """
+    categories = probs[NONE_CATEGORY_IDX + 1 :]
+    if curve is None:
+        return categories
+    x = _log10_ratio(categories, probs[NONE_CATEGORY_IDX : NONE_CATEGORY_IDX + 1])
+    return _sigmoid_curve(curve, x)
+
+
+def class_score_bands(
+    pre_change: torch.Tensor,
+    post_change: torch.Tensor,
+    calibration: ScoreCalibration | None,
+) -> torch.Tensor:
+    """Get the per-category score bands of both change category heads.
+
+    Args:
+        pre_change: (C_pre, H, W) pre change head softmax.
+        post_change: (C_post, H, W) post change head softmax.
+        calibration: the calibration, or None for the raw probabilities.
+
+    Returns:
+        the (C_pre - 2 + C_post - 2, H, W) scores in [0, 1] (pre categories, then
+        post categories).
+    """
+    return torch.cat(
+        [
+            class_scores(pre_change, calibration.pre if calibration else None),
+            class_scores(post_change, calibration.post if calibration else None),
+        ]
+    )

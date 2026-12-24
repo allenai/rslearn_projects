@@ -1,11 +1,11 @@
 """Prediction writer that writes LCC window outputs into a GeoZarr store.
 
-The standard RslearnWriter encodes each window's 55-band uint16 output as a GeoTIFF
+The standard RslearnWriter encodes each window's 86-band uint16 output as a GeoTIFF
 in the main loop, which the prediction pipeline then had to read back. LCCTileWriter
 instead merges each window's crops in memory and hands the merged array to a thread
 pool (zstd and numpy release the GIL, and threads avoid pickling ~0.5 GB arrays)
-that writes the window into the GeoZarr store (plus the probability arrays in full
-stores) and computes its 2x reduction for the pyramid store.
+that writes the window into the GeoZarr store (plus the per-category score arrays in
+calibrated stores) and computes its 2x reduction for the pyramid store.
 
 The level-1 blocks are kept in ``results`` for the prediction pipeline to assemble
 per tile. A semaphore caps the merged windows in flight to bound memory.
@@ -92,7 +92,7 @@ class LCCTileWriter(RslearnWriter):
         self._executor: ThreadPoolExecutor | None = None
         self._semaphore = threading.Semaphore(max_pending_windows)
         self._futures: list[Future[WindowResult]] = []
-        self._full_store = False
+        self._class_score_store = False
 
     def setup(
         self, trainer: Trainer, pl_module: LightningModule, stage: str | None = None
@@ -108,7 +108,7 @@ class LCCTileWriter(RslearnWriter):
         detail = geozarr.read_store_detail(self.zarr_store_path)
         if detail is None:
             raise ValueError(f"GeoZarr store {self.zarr_store_path} does not exist")
-        self._full_store = detail == geozarr.DETAIL_FULL
+        self._class_score_store = detail == geozarr.DETAIL_CALIBRATED
         if self._executor is None:
             self._executor = ThreadPoolExecutor(
                 max_workers=self.workers, thread_name_prefix="lcc_writer"
@@ -169,7 +169,11 @@ class LCCTileWriter(RslearnWriter):
             bounds,
             change,
             change_dates,
-            prob_arrays=geozarr.prob_window_arrays(arr) if self._full_store else None,
+            class_score_arrays=(
+                geozarr.class_score_window_arrays(arr)
+                if self._class_score_store
+                else None
+            ),
         )
         level1 = reduce_2x(change, change_dates) if self.pyramid else None
         logger.debug("wrote window %s", name)

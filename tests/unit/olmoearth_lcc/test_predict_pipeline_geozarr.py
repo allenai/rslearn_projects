@@ -31,6 +31,7 @@ from rslp.olmoearth_lcc.lcc_model.output_bands import (
     POST_CHANGE_BAND_OFFSET,
     POST_CHANGE_BANDS,
     POST_CHANGE_CATEGORY_NAMES,
+    POST_CLASS_SCORE_BAND_OFFSET,
     PRE_CHANGE_BAND_OFFSET,
     PRE_CHANGE_BANDS,
     SCORE_BAND_OFFSET,
@@ -72,6 +73,7 @@ def _fake_output() -> np.ndarray:
     change[DST_BAND_OFFSET + URBAN] = 220
     change[POST_CHANGE_BAND_OFFSET + NONE_CATEGORY_IDX] = 0
     change[POST_CHANGE_BAND_OFFSET + NEW_BUILDING] = 240
+    change[POST_CLASS_SCORE_BAND_OFFSET + NEW_BUILDING - 2] = 235
 
     # Raw scores: binary change probability and each head's argmax probability.
     arr[SCORE_BAND_OFFSET] = arr[BINARY_CHANGE_BAND]
@@ -238,14 +240,14 @@ def test_predict_pipeline_geozarr(
     predict_pipeline.predict_pipeline(scratch_path=str(tmp_path / "scratch2"), **kwargs)
 
 
-def test_predict_pipeline_full_store_with_pyramid(
+def test_predict_pipeline_calibrated_store_with_pyramid(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store_path = str(tmp_path / "lcc.zarr")
     pyramid_path = str(tmp_path / "lcc_pyramid.zarr")
     out_path = tmp_path / "out"
     out_path.mkdir()
-    geozarr.init_store(store_path, detail=geozarr.DETAIL_FULL, zone_numbers=[10])
+    geozarr.init_store(store_path, detail=geozarr.DETAIL_CALIBRATED, zone_numbers=[10])
     geozarr_pyramid.init_pyramid_store(pyramid_path, store_path, zone_numbers=[10])
 
     monkeypatch.setattr(predict_pipeline, "materialize_dataset", _fake_materialize)
@@ -278,7 +280,7 @@ def test_predict_pipeline_full_store_with_pyramid(
     assert "write_pyramid" in meta["timings"]
     assert len(meta["windows"]) == 2
 
-    # Full stores hold the per-head probabilities.
+    # Calibrated stores hold the per-category scores.
     window_bounds = (
         bounds[0],
         bounds[1],
@@ -286,15 +288,16 @@ def test_predict_pipeline_full_store_with_pyramid(
         bounds[1] + PATCH_SIZE,
     )
     region = _read_region(store_path, window_bounds)
-    post_probs = region["post_change_probs"]
-    assert post_probs.shape == (
-        len(POST_CHANGE_CATEGORY_NAMES) - 1,
+    post_scores = region["post_change_class_scores"]
+    assert post_scores.shape == (
+        len(POST_CHANGE_CATEGORY_NAMES) - 2,
         PATCH_SIZE,
         PATCH_SIZE,
     )
-    assert post_probs.sel(post_change_probs_band="new_building")[550, 550] == 240
-    assert post_probs.sel(post_change_probs_band="none")[0, 0] == 250
-    assert region["src_probs"].sel(src_probs_band="tree")[0, 0] == 200
+    building = post_scores.sel(post_change_class_scores_band="new_building")
+    assert building[550, 550] == 235
+    assert building[0, 0] == 0
+    assert region["pre_change_class_scores"].shape[0] == 7
 
     # The change pixel survives down to the coarsest level, and the rest of the
     # first window stays valid (category "none") rather than nodata.

@@ -23,11 +23,12 @@ change scores below 16 are stored as 0 (see
 geozarr_window_arrays).
 
 Stores have a detail mode (the ``detail`` root attribute). Compact stores hold only the
-two arrays above. Full stores (meant for small runs) also hold one uint8 array per
-classification head with the softmax probabilities scaled 0-255 and no zeroing (see
-PROB_ARRAYS): ``src_probs`` and ``dst_probs`` over the land cover classes, and
-``pre_change_probs`` and ``post_change_probs`` over "none" plus the change categories.
-The nodata class of each head is not stored.
+two arrays above. Calibrated stores also hold one uint8 array per change category head
+with the per-category (calibrated, see calibration.class_score_bands) scores scaled
+0-255 and no zeroing (see CLASS_SCORE_ARRAYS): ``pre_change_class_scores`` and
+``post_change_class_scores``, one band per category (without nodata and none). They
+are used to select pixels by a per-category score threshold, e.g. at a chosen
+validation recall. The calibration is in the ``score_calibration`` root attribute.
 
 The store is created once by ``init_store`` (root, all zone groups, arrays, and
 consolidated metadata). It builds the skeleton in memory and uploads each object
@@ -65,9 +66,11 @@ from .output_bands import (
     POST_CHANGE_BAND_OFFSET,
     POST_CHANGE_BANDS,
     POST_CHANGE_CATEGORY_NAMES,
+    POST_CLASS_SCORE_BAND_OFFSET,
     PRE_CHANGE_BAND_OFFSET,
     PRE_CHANGE_BANDS,
     PRE_CHANGE_CATEGORY_NAMES,
+    PRE_CLASS_SCORE_BAND_OFFSET,
     SCORE_BAND_OFFSET,
     SRC_BAND_OFFSET,
     TS_POST_DAYS_BAND,
@@ -95,16 +98,17 @@ CHANGE_BAND_DIM = "change_band"
 CHANGE_DATES_BAND_DIM = "change_dates_band"
 
 DETAIL_COMPACT = "compact"
-DETAIL_FULL = "full"
-DETAILS = [DETAIL_COMPACT, DETAIL_FULL]
+DETAIL_CALIBRATED = "calibrated"
+DETAILS = [DETAIL_COMPACT, DETAIL_CALIBRATED]
 
 
 @dataclass(frozen=True)
-class ProbArray:
-    """A full-mode probability array: one classification head's softmax outputs."""
+class ClassScoreArray:
+    """A calibrated-mode array: one change category head's per-category scores."""
 
     name: str
-    # Class names of the stored bands (the head's classes without nodata).
+    # Category names of the stored bands (the head's categories without nodata and
+    # none).
     bands: list[str]
     # Index of the first stored band within output_bands.OUTPUT_BANDS.
     output_band_offset: int
@@ -115,16 +119,16 @@ class ProbArray:
         return f"{self.name}_band"
 
 
-PROB_ARRAYS = [
-    ProbArray("src_probs", LC_CLASS_NAMES[1:NUM_LC_CLASSES], SRC_BAND_OFFSET + 1),
-    ProbArray("dst_probs", LC_CLASS_NAMES[1:NUM_LC_CLASSES], DST_BAND_OFFSET + 1),
-    ProbArray(
-        "pre_change_probs", PRE_CHANGE_CATEGORY_NAMES[1:], PRE_CHANGE_BAND_OFFSET + 1
+CLASS_SCORE_ARRAYS = [
+    ClassScoreArray(
+        "pre_change_class_scores",
+        PRE_CHANGE_CATEGORY_NAMES[NONE_CATEGORY_IDX + 1 :],
+        PRE_CLASS_SCORE_BAND_OFFSET,
     ),
-    ProbArray(
-        "post_change_probs",
-        POST_CHANGE_CATEGORY_NAMES[1:],
-        POST_CHANGE_BAND_OFFSET + 1,
+    ClassScoreArray(
+        "post_change_class_scores",
+        POST_CHANGE_CATEGORY_NAMES[NONE_CATEGORY_IDX + 1 :],
+        POST_CLASS_SCORE_BAND_OFFSET,
     ),
 ]
 
@@ -167,6 +171,8 @@ PROJ_CONVENTION = {
 ZARR_CONVENTIONS = [SPATIAL_CONVENTION, PROJ_CONVENTION]
 
 DETAIL_ATTR = "detail"
+# Root attribute with the model's score calibration (None for raw probabilities).
+SCORE_CALIBRATION_ATTR = "score_calibration"
 
 # Name of the metadata document of each group and array.
 ZARR_JSON = "zarr.json"
@@ -253,15 +259,18 @@ CHANGE_ARRAY_SPECS = [
     ),
 ]
 
-PROB_ARRAY_SPECS = [
+CLASS_SCORE_ARRAY_SPECS = [
     ArraySpec(
-        prob_array.name,
-        prob_array.bands,
-        prob_array.band_dim,
+        class_score_array.name,
+        class_score_array.bands,
+        class_score_array.band_dim,
         "uint8",
-        {"bands": prob_array.bands, "units": "probability scaled 0-255"},
+        {
+            "bands": class_score_array.bands,
+            "units": "per-category score (calibrated probability) scaled 0-255",
+        },
     )
-    for prob_array in PROB_ARRAYS
+    for class_score_array in CLASS_SCORE_ARRAYS
 ]
 
 
@@ -269,8 +278,8 @@ def get_array_specs(detail: str) -> list[ArraySpec]:
     """Get the data arrays of each zone group for a store detail mode."""
     if detail == DETAIL_COMPACT:
         return CHANGE_ARRAY_SPECS
-    if detail == DETAIL_FULL:
-        return CHANGE_ARRAY_SPECS + PROB_ARRAY_SPECS
+    if detail == DETAIL_CALIBRATED:
+        return CHANGE_ARRAY_SPECS + CLASS_SCORE_ARRAY_SPECS
     raise ValueError(f"unknown detail {detail}, expected one of {DETAILS}")
 
 
@@ -406,6 +415,7 @@ def init_store(
     detail: str = DETAIL_COMPACT,
     zone_numbers: list[int] | None = None,
     overwrite: bool = False,
+    score_calibration: dict[str, Any] | None = None,
 ) -> None:
     """Create the GeoZarr store skeleton (root, zone groups, arrays, metadata).
 
@@ -420,6 +430,9 @@ def init_store(
         detail: the detail mode, one of DETAILS.
         zone_numbers: the UTM zone numbers to create groups for (default all 60).
         overwrite: whether to overwrite an existing store.
+        score_calibration: the model's score calibration (the dict form of
+            calibration.ScoreCalibration), recorded in the attributes; None if the
+            scores are raw probabilities.
     """
     array_specs = get_array_specs(detail)
     zones = list(range(1, 61)) if zone_numbers is None else zone_numbers
@@ -434,10 +447,13 @@ def init_store(
         "are 0. "
         "binary_change < binary_change_zero_threshold is stored as 0."
     )
-    if detail == DETAIL_FULL:
+    if detail == DETAIL_CALIBRATED:
         description += (
-            " The *_probs arrays hold each head's softmax probabilities scaled "
-            "0-255 (without the nodata class and without zeroing)."
+            " The *_class_scores arrays hold each change category head's "
+            "per-category scores scaled 0-255 (sigmoid(a * log10(p_category / "
+            "p_none) + b) with the head's curve from score_calibration, or the "
+            "raw probability if it is null; without nodata and none, and "
+            "without zeroing)."
         )
 
     def build(root: zarr.Group) -> None:
@@ -446,6 +462,7 @@ def init_store(
                 "zarr_conventions": ZARR_CONVENTIONS,
                 DETAIL_ATTR: detail,
                 "model_config": model_config,
+                SCORE_CALIBRATION_ATTR: score_calibration,
                 "spatial_layout": "utm_zones",
                 "gsd": float(RESOLUTION),
                 "lc_class_names": LC_CLASS_NAMES,
@@ -501,6 +518,7 @@ def ensure_store(
     store_path: str,
     model_config: str | None = None,
     detail: str = DETAIL_COMPACT,
+    score_calibration: dict[str, Any] | None = None,
 ) -> None:
     """Create the store unless it already exists.
 
@@ -508,6 +526,8 @@ def ensure_store(
         store_path: the Zarr store path or URL.
         model_config: the model config used for prediction.
         detail: the detail mode, one of DETAILS.
+        score_calibration: the model's score calibration, recorded in the
+            attributes of a new store.
 
     Raises:
         ValueError: if the store exists but was created with a different detail
@@ -515,7 +535,12 @@ def ensure_store(
     """
     existing_detail = read_store_detail(store_path)
     if existing_detail is None:
-        init_store(store_path, model_config=model_config, detail=detail)
+        init_store(
+            store_path,
+            model_config=model_config,
+            detail=detail,
+            score_calibration=score_calibration,
+        )
         return
     if existing_detail != detail:
         raise ValueError(
@@ -593,25 +618,25 @@ def geozarr_window_arrays(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return change, dates
 
 
-def prob_window_arrays(arr: np.ndarray) -> dict[str, np.ndarray]:
-    """Derive the full-mode probability arrays from a full output window array.
+def class_score_window_arrays(arr: np.ndarray) -> dict[str, np.ndarray]:
+    """Derive the calibrated-mode per-category score arrays from an output window array.
 
     Args:
         arr: (len(OUTPUT_BANDS), H, W) array with probabilities scaled 0-255.
 
     Returns:
-        map from PROB_ARRAYS name to its uint8 (num bands, H, W) array.
+        map from CLASS_SCORE_ARRAYS name to its uint8 (num bands, H, W) array.
     """
     return {
-        prob_array.name: np.clip(
+        class_score_array.name: np.clip(
             arr[
-                prob_array.output_band_offset : prob_array.output_band_offset
-                + len(prob_array.bands)
+                class_score_array.output_band_offset : class_score_array.output_band_offset
+                + len(class_score_array.bands)
             ],
             0,
             255,
         ).astype(np.uint8)
-        for prob_array in PROB_ARRAYS
+        for class_score_array in CLASS_SCORE_ARRAYS
     }
 
 
@@ -689,7 +714,7 @@ def write_window(
     bounds: PixelBounds,
     change: np.ndarray,
     change_dates: np.ndarray,
-    prob_arrays: dict[str, np.ndarray] | None = None,
+    class_score_arrays: dict[str, np.ndarray] | None = None,
 ) -> None:
     """Write one window's outputs into its zone's arrays.
 
@@ -704,8 +729,8 @@ def write_window(
         bounds: the window's pixel bounds.
         change: the uint8 (len(CHANGE_BANDS), H, W) array.
         change_dates: the uint16 (len(CHANGE_DATES_BANDS), H, W) array.
-        prob_arrays: the full-mode probability arrays (see prob_window_arrays), for
-            full stores.
+        class_score_arrays: the per-category score arrays (see
+            class_score_window_arrays), for calibrated stores.
     """
     zone_number = check_zone_projection(projection)
     check_bounds_aligned(bounds, SHARD_SIZE)
@@ -715,7 +740,11 @@ def write_window(
     write_arrays(
         group,
         bounds,
-        {CHANGE_ARRAY: change, CHANGE_DATES_ARRAY: change_dates, **(prob_arrays or {})},
+        {
+            CHANGE_ARRAY: change,
+            CHANGE_DATES_ARRAY: change_dates,
+            **(class_score_arrays or {}),
+        },
     )
 
 
@@ -731,7 +760,7 @@ def read_window(
 
     Returns:
         map from array name to its (band, y, x) data: change and change_dates, plus
-        the probability arrays in full stores.
+        the per-category score arrays in calibrated stores.
     """
     zone_number = check_zone_projection(projection)
     group = zarr.open_group(
@@ -741,7 +770,9 @@ def read_window(
     height = bounds[3] - bounds[1]
     width = bounds[2] - bounds[0]
     names = [CHANGE_ARRAY, CHANGE_DATES_ARRAY] + [
-        prob_array.name for prob_array in PROB_ARRAYS if prob_array.name in group
+        class_score_array.name
+        for class_score_array in CLASS_SCORE_ARRAYS
+        if class_score_array.name in group
     ]
     arrays = {}
     for name in names:

@@ -107,8 +107,10 @@ def _write_tile(tmp_path: pathlib.Path, detail: str) -> tuple[str, UPath]:
         window_bounds,
         change,
         dates,
-        prob_arrays=(
-            geozarr.prob_window_arrays(arr) if detail == geozarr.DETAIL_FULL else None
+        class_score_arrays=(
+            geozarr.class_score_window_arrays(arr)
+            if detail == geozarr.DETAIL_CALIBRATED
+            else None
         ),
     )
 

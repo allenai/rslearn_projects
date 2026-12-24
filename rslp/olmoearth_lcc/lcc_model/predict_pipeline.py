@@ -77,6 +77,24 @@ MODEL_CONFIG_FNAME = (
     "data/olmoearth_lcc/lcc_model/config_bp_abs_bpcat_1pass_predict.yaml"
 )
 
+
+def read_score_calibration(
+    model_config: str = MODEL_CONFIG_FNAME,
+) -> dict[str, Any] | None:
+    """Read the score calibration of a predict config.
+
+    Args:
+        model_config: the predict model config path.
+
+    Returns:
+        the LCCMultiTask score_calibration (dict form), or None if it has none.
+    """
+    with open(model_config) as f:
+        config = yaml.safe_load(f)
+    task_args = config["data"]["init_args"]["task"].get("init_args") or {}
+    return task_args.get("score_calibration")
+
+
 PREDICTION_GROUP = "predict"
 
 # Parallel workers for the materialize step. This runs alongside prediction of the

@@ -49,21 +49,21 @@ data:
         annotations_path: unused_in_predict_mode
         score_calibration:
           binary:
-            a: 1.010961967891801
-            b: -0.2885926438527159
+            a: 0.6872761222925502
+            b: -0.15154911526172843
           pre:
-            a: 0.6758222546961952
-            b: -0.4364784422699236
+            a: 0.4919201701858968
+            b: -0.5316895745623151
           post:
-            a: 0.778144326119981
-            b: -0.22049676072402102
+            a: 0.6179678271515388
+            b: -0.08668422779571006
           pre_margin:
-            a: 0.0
-            b: 5.099866427824192
+            a: 0.6417747215187757
+            b: -0.93869868856547
           post_margin:
-            a: 0.8870597919360723
-            b: -0.7228560568493319
-          source: run 17 (2026_11_22_lcc bp_abs_bpcat_1pass best.ckpt) val e30, fit 2026-11-22
+            a: 0.6328674856019401
+            b: -0.761089080356648
+          source: 2026_12_23_lcc bp_abs_bpcat_1pass best.ckpt val e30, fit 2026-12-23
         input_mapping:
           binary:
             label_binary: targets
@@ -138,6 +138,6 @@ trainer:
           class_path: rslearn.train.prediction_writer.RasterMerger
           init_args:
             overlap_pixels: 16
-project_name: 2026_11_22_lcc
+project_name: 2026_12_23_lcc
 run_name: bp_abs_bpcat_1pass
 management_dir: ${RSLP_PREFIX}/projects

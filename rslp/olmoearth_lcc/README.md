@@ -535,18 +535,22 @@ builds the 22-image stack without needing annotations or multiple frequent optio
 
 #### Output
 
-Per-window output at `<window>/layers/output_change/<bandset>/geotiff.tif` (60 uint16
+Per-window output at `<window>/layers/output_change/<bandset>/geotiff.tif` (86 uint16
 bands):
 - `binary`: 3-channel probability map (nodata / no_change / change)
 - `src`: 11-channel source category probabilities
 - `dst`: 11-channel destination category probabilities
 - `ts_pre_days` / `ts_post_days`: predicted pre/post change dates as integer days
   since 1970-01-01
-- `pre_change` / `post_change`: 8/20-channel change-category probabilities (class
+- `pre_change` / `post_change`: 9/21-channel change-category probabilities (class
   layout [nodata, none, <options...>])
 - `score_binary_change` / `score_pre_change` / `score_post_change`: the binary
   change and change-category scores (optionally calibrated, see
   `lcc_model/calibration.py`)
+- `class_score_pre_<category>` / `class_score_post_<category>`: 7/19 per-category
+  scores of each change category head (every category, not only the argmax;
+  calibrated `sigmoid(a * log10(p_category / p_none) + b)` with the head's curve, or
+  the raw probability without a calibration)
 
 Probabilities and scores are scaled to 0-255.
 
@@ -616,8 +620,9 @@ the WEKA mount that the workers also see (not a `gs://` or other URL).
 below). It is created if missing.
 
 Optional flags:
-- `--zarr_detail full`: create the store in full mode, with the per-head
-  probabilities (meant for small runs; default `compact`).
+- `--zarr_detail calibrated`: create the store in calibrated mode, with the
+  per-category scores of both change category heads (for selecting pixels by a
+  per-category threshold; default `compact`).
 - `--zarr_pyramid_path /path/to/lcc_20250601_pyramid.zarr`: also write each tile's
   overviews into a separate pyramid store (see below), created if missing.
 - `--epsg_code 32651`: restrict to one UTM zone (326NN and 327NN select the same
@@ -742,16 +747,17 @@ probabilities were most of the compressed size). The class-name lists, detail mo
 and model config are stored in the root attributes.
 
 The store's detail mode (`detail` root attribute) is set at creation. Compact stores
-(the default) hold only the two arrays above. Full stores (`--zarr_detail full`,
-meant for small runs) add one uint8 array per classification head with the softmax
-probabilities scaled 0-255, without the nodata class and without zeroing. Each has
-its own band dimension, with the class names as band coordinates:
+(the default) hold only the two arrays above. Calibrated stores
+(`--zarr_detail calibrated`) add one uint8 array per change category head with the
+per-category scores (the `class_score_*` output bands) scaled 0-255, without nodata
+and none and without zeroing. They are meant for selecting pixels by a per-category
+score threshold, e.g. the score that reaches a chosen recall on the validation set;
+the calibration is in the `score_calibration` root attribute (every store has it).
+Each has its own band dimension, with the category names as band coordinates:
 
-- `src_probs` / `dst_probs` (`src_probs_band` / `dst_probs_band`): the 13 land
-  cover classes.
-- `pre_change_probs` (`pre_change_probs_band`): "none" plus the 6 pre-change
+- `pre_change_class_scores` (`pre_change_class_scores_band`): the 7 pre-change
   categories.
-- `post_change_probs` (`post_change_probs_band`): "none" plus the 19 post-change
+- `post_change_class_scores` (`post_change_class_scores_band`): the 19 post-change
   categories.
 
 `write_jobs` fails if an existing store has a different detail mode.
@@ -833,8 +839,8 @@ again (so a rerun may queue fewer than `--count` new tiles).
 Arguments:
 - `--start_time` / `--end_time`: range from which to uniformly sample each tile's
   reference timestamp.
-- `--zarr_store_path`: the GeoZarr store (required); `--zarr_detail full` for
-  the per-head probabilities.
+- `--zarr_store_path`: the GeoZarr store (required); `--zarr_detail calibrated`
+  for the per-category scores.
 - `--job_dir`: the job directory to write the tasks to.
 - `--region china` / `--region africa`: sample within a rough polygon of mainland
   China or sub-Saharan Africa instead of worldwide (`global`, the default).

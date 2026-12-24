@@ -25,7 +25,7 @@ from rslp.utils.tiling import UTM_MAX_LAT, UTM_MIN_LAT
 
 from . import geozarr, geozarr_pyramid
 from .job_dir import JobConfig, PredictTaskArgs, check_local_path, write_job_dir
-from .predict_pipeline import MODEL_CONFIG_FNAME
+from .predict_pipeline import MODEL_CONFIG_FNAME, read_score_calibration
 from .tiling import (
     RESOLUTION,
     TILE_SIZE,
@@ -158,6 +158,7 @@ def write_tasks(
         zarr_store_path,
         model_config=MODEL_CONFIG_FNAME,
         detail=zarr_detail,
+        score_calibration=read_score_calibration(),
     )
     if zarr_pyramid_path is not None:
         geozarr_pyramid.ensure_pyramid_store(zarr_pyramid_path, zarr_store_path)

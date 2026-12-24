@@ -8,7 +8,8 @@ import pytest
 import torch.nn as nn
 import yaml
 
-from rslp.olmoearth_lcc.lcc_model import output_bands
+from rslp.olmoearth_lcc.lcc_model import output_bands, predict_pipeline
+from rslp.olmoearth_lcc.lcc_model.calibration import ScoreCalibration
 from rslp.olmoearth_lcc.lcc_model.model import ChangeModel
 from rslp.olmoearth_lcc.lcc_model.output_bands import (
     LC_CLASS_NAMES,
@@ -128,5 +129,13 @@ def test_predict_rslearn_config_output_bands() -> None:
     assert _bands(layers["output_post_change"]) == output_bands.POST_CHANGE_BANDS
 
 
+def test_read_score_calibration() -> None:
+    calibration = predict_pipeline.read_score_calibration(
+        str(CONFIG_DIR / "config_bp_abs_bpcat_1pass_predict.yaml")
+    )
+    assert calibration is not None
+    assert ScoreCalibration.from_dict(calibration).post.a > 0
+
+
 def test_output_band_count() -> None:
-    assert len(output_bands.OUTPUT_BANDS) == 60
+    assert len(output_bands.OUTPUT_BANDS) == 86

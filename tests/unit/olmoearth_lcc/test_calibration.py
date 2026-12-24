@@ -11,8 +11,12 @@ from rslp.olmoearth_lcc.lcc_model.output_bands import (
     OUTPUT_BANDS,
     POST_CHANGE_BAND_OFFSET,
     POST_CHANGE_CATEGORY_NAMES,
+    POST_CLASS_SCORE_BAND_OFFSET,
+    POST_CLASS_SCORE_BANDS,
     PRE_CHANGE_BAND_OFFSET,
     PRE_CHANGE_CATEGORY_NAMES,
+    PRE_CLASS_SCORE_BAND_OFFSET,
+    PRE_CLASS_SCORE_BANDS,
     SCORE_BAND_OFFSET,
 )
 
@@ -86,6 +90,52 @@ def test_category_score_quantized_tie_uses_none_branch() -> None:
     x = math.log10(0.4995 / 0.4990)
     score = calibration.category_score(probs, CAL.post, CAL.post_margin)
     assert score.item() == pytest.approx(1 - _sig(0.7 * x), abs=1e-5)
+
+
+def test_class_scores() -> None:
+    probs = _probs(_post(0.9, {"new_building": 0.06, "settlement": 0.04}))
+    scores = calibration.class_scores(probs, CAL.post)
+    assert scores.shape == (len(POST_CHANGE_CATEGORY_NAMES) - 2, 1, 1)
+    building = POST_CHANGE_CATEGORY_NAMES.index("new_building") - 2
+    settlement = POST_CHANGE_CATEGORY_NAMES.index("settlement") - 2
+    # Every category is scored, not only the argmax (none here).
+    assert scores[building].item() == pytest.approx(
+        _sig(0.7 * math.log10(0.06 / 0.9)), abs=1e-5
+    )
+    assert scores[settlement].item() == pytest.approx(
+        _sig(0.7 * math.log10(0.04 / 0.9)), abs=1e-5
+    )
+    # A zero probability is clipped to PROB_EPS like the other scores.
+    zero = POST_CHANGE_CATEGORY_NAMES.index("flooding") - 2
+    assert scores[zero].item() == pytest.approx(
+        _sig(0.7 * math.log10(calibration.PROB_EPS / 0.9)), abs=1e-5
+    )
+    # Without a calibration: the raw category probabilities.
+    raw = calibration.class_scores(probs, None)
+    assert raw[building].item() == pytest.approx(0.06)
+
+
+def test_class_score_bands_layout() -> None:
+    pre = _probs(
+        [0.0, 0.5]
+        + [0.5 / (len(PRE_CHANGE_CATEGORY_NAMES) - 2)]
+        * (len(PRE_CHANGE_CATEGORY_NAMES) - 2)
+    )
+    post = _probs(_post(0.9, {"new_building": 0.1}))
+    bands = calibration.class_score_bands(pre, post, CAL)
+    assert bands.shape[0] == len(PRE_CLASS_SCORE_BANDS) + len(POST_CLASS_SCORE_BANDS)
+    assert OUTPUT_BANDS[PRE_CLASS_SCORE_BAND_OFFSET] == "class_score_pre_tree_loss"
+    assert OUTPUT_BANDS[
+        POST_CLASS_SCORE_BAND_OFFSET + len(POST_CLASS_SCORE_BANDS) - 1
+    ] == ("class_score_post_new_reservoir")
+    building = (
+        len(PRE_CLASS_SCORE_BANDS)
+        + POST_CHANGE_CATEGORY_NAMES.index("new_building")
+        - 2
+    )
+    assert bands[building].item() == pytest.approx(
+        _sig(0.7 * math.log10(0.1 / 0.9)), abs=1e-5
+    )
 
 
 def test_ratio_clipping() -> None:

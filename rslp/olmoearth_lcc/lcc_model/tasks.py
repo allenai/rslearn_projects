@@ -30,7 +30,7 @@ from torchmetrics.utilities import dim_zero_cat
 from typing_extensions import override
 from upath import UPath
 
-from .calibration import ScoreCalibration, quantize, score_bands
+from .calibration import ScoreCalibration, class_score_bands, quantize, score_bands
 from .output_bands import OUTPUT_BANDS
 from .timestamp_encoding import MAX_DAY_VALUE, parse_date
 from .transforms import ANNOTATION_KEY, TS_END_KEY, TS_START_KEY
@@ -309,8 +309,9 @@ class LCCMultiTask(MultiTask):
                 pre_change, post_change, ts_start, ts_end).
             input_mapping: per-task raw-input remapping.
             annotations_path: path to lcc_annotations.json sidecar.
-            score_calibration: calibration of the score bands, in the dict form of
-                calibration.ScoreCalibration; None stores the raw probabilities.
+            score_calibration: calibration of the score bands and per-category
+                score bands, in the dict form of calibration.ScoreCalibration; None
+                stores the raw probabilities.
         """
         super().__init__(tasks=tasks, input_mapping=input_mapping)
         self.annotations_path = annotations_path
@@ -359,7 +360,7 @@ class LCCMultiTask(MultiTask):
     def process_output(
         self, raw_output: Any, metadata: SampleMetadata
     ) -> npt.NDArray[np.uint16]:
-        """Stack per-task outputs into a 60-band uint16 CHW array.
+        """Stack per-task outputs into an 86-band uint16 CHW array.
 
         The two timestamp bands hold the predicted pre-change and post-change
         dates as integer days since 1970-01-01, derived from the per-pixel
@@ -374,9 +375,11 @@ class LCCMultiTask(MultiTask):
         14..24 = dst (softmax probs)
         25     = ts_pre_days (days since 1970-01-01)
         26     = ts_post_days (days since 1970-01-01)
-        27..34 = pre_change (softmax probs)
-        35..54 = post_change (softmax probs)
-        55..57 = binary_change / pre_change / post_change scores
+        27..35 = pre_change (softmax probs)
+        36..56 = post_change (softmax probs)
+        57..59 = binary_change / pre_change / post_change scores
+        60..66 = per-category pre_change scores (without nodata and none)
+        67..85 = per-category post_change scores (without nodata and none)
         """
         parts: list[npt.NDArray[np.uint16]] = []
         for task_name in ("binary", "src", "dst"):
@@ -401,6 +404,13 @@ class LCCMultiTask(MultiTask):
             self.score_calibration,
         )
         parts.append(quantize(scores).cpu().numpy().astype(np.uint16))
+
+        class_scores = class_score_bands(
+            raw_output["pre_change"].float(),
+            raw_output["post_change"].float(),
+            self.score_calibration,
+        )
+        parts.append(quantize(class_scores).cpu().numpy().astype(np.uint16))
 
         output = np.concatenate(parts, axis=0)
         if output.shape[0] != len(OUTPUT_BANDS):
